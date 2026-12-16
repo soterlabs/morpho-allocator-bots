@@ -6,7 +6,7 @@
  */
 
 import type { BandConfig } from './band-config.js';
-import { withCapHeadroom } from './allocation-logic.js';
+import { DUST_FLOOR_USDS, withCapHeadroom } from './allocation-logic.js';
 import type { BandDecision, MarketObservation } from './band-controller.js';
 import { computeMarketCap, type MarketConfig } from './market-config.js';
 import { computeEffectiveMarketCap } from './optimizer-logic.js';
@@ -55,10 +55,22 @@ function priorityWithdrawalThreshold(decision: BandDecision, observation: Market
 }
 
 /**
+ * Drop threshold the market's final leg must clear, or undefined for the global min
+ * action: priorityWithdrawalThreshold for a priority withdrawal, the dust floor for a
+ * wind-down step (the controller sized it at or above that floor, and reconciliation
+ * never cuts it).
+ */
+function dropThreshold(decision: BandDecision, observation: MarketObservation, cfg: BandConfig): bigint | undefined {
+  if (decision.rule === 'R-PRIORITY-WITHDRAWAL') return priorityWithdrawalThreshold(decision, observation, cfg);
+  if (decision.rule === 'R-WIND-DOWN') return DUST_FLOOR_USDS;
+  return undefined;
+}
+
+/**
  * The reconciliation wish for one market: the decision's delta with its priority
- * flag, whether the market is the PRIMARY one, the band tier of an ordinary
- * withdrawal, and the drop threshold the leg must clear — priorityWithdrawalThreshold
- * for a priority withdrawal, the global min action otherwise.
+ * flag, whether the market is the PRIMARY one or one being wound down (exempt from
+ * the sleeve floor), whether the deposit restores the market's seed, the band tier of
+ * an ordinary withdrawal, and the drop threshold the leg must clear (dropThreshold).
  */
 export function toReconcileMarket(
   market: MarketConfig, observation: MarketObservation, decision: BandDecision, cfg: BandConfig,
@@ -69,10 +81,10 @@ export function toReconcileMarket(
     delta: decision.targetAmount - observation.vaultAssets,
     priority: decision.priority,
     primary: market.mode === 'PRIMARY',
+    floorExempt: market.mode === 'WINDING_DOWN',
+    seed: decision.rule === 'R-SEED',
     bandUtilBps: decision.bandUtilBps,
-    minActionUsds: decision.rule === 'R-PRIORITY-WITHDRAWAL'
-      ? priorityWithdrawalThreshold(decision, observation, cfg)
-      : undefined,
+    minActionUsds: dropThreshold(decision, observation, cfg),
     totalSupplyAssets: observation.totalSupplyAssets,
     totalBorrowAssets: observation.totalBorrowAssets,
     anchorApy: observation.anchorApy,

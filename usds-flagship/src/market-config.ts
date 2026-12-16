@@ -47,12 +47,20 @@ export interface MarketConfig {
   // totalAssets) — off-chain mirrors of the vault's caps, same semantics as the bps mode's
   // absoluteCap: the executor reads the on-chain absolute cap only as a live deposit
   // ceiling, and a breach of these (not of either on-chain cap) is what triggers a priority
-  // withdrawal. Every non-RETIRED market must set at least one in bands mode
-  // (validateBandsMarkets), so the breach line is always a conscious operator choice; only
-  // a RETIRED market may have neither. 0 means "hold nothing" — drained down to the dust
-  // floor.
+  // withdrawal. Every STEERED / PRIMARY market must set at least one in bands mode
+  // (validateBandsMarkets), so the breach line is always a conscious operator choice; a
+  // RETIRED or WINDING_DOWN market may have neither (neither ever deposits, and a
+  // wind-down ignores caps). 0 means "hold nothing" — drained down to the dust floor.
   capUsds?: bigint;
   capBps?: number;
+  // Bands-mode seed from SEED_<MARKET>_USDS (whole USDS): the minimum position the bot
+  // keeps in a STEERED or PRIMARY market whatever its borrow demand — it deposits up to
+  // the seed and steering never withdraws below it. A rate target or a utilization floor
+  // sizes a deposit off the market's borrow, so without a seed a market with no borrow
+  // never gets its first dollar. Only a cap breach takes the position under the seed.
+  // Unset or 0 = no seed. Ignored in RETIRED and WINDING_DOWN (ignoredSeedWarnings) and
+  // in bps mode.
+  seedUsds?: bigint;
   // When true, this market absorbs an equal share of overflow from absolute-capped markets on
   // top of its own bps target. Set on cbBTC/USDS and wstETH/USDS to soak up PT-sUSDS overflow.
   overflowReceiver?: boolean;
@@ -62,10 +70,12 @@ export interface MarketConfig {
   // Used by the bps mode only — bands mode derives the per-cycle utilization hold from the
   // band decision instead.
   maxUtilizationBps?: number;
-  // Bands-mode role of this market (ALLOCATION_MODE=bands; bps mode rejects PRIMARY):
+  // Bands-mode role of this market (ALLOCATION_MODE=bands; bps mode rejects PRIMARY and
+  // WINDING_DOWN):
   //   STEERED  — held where its borrow rate meets SSR + margin (rate-target steering)
   //   PRIMARY  — asks for deposits up to its cap (never under its own utilization
-  //              floor), served first (at most one)
+  //              floor), served ahead of every deposit but a seed (at most one)
+  //   WINDING_DOWN — being exited: withdrawals only, up to WIND_DOWN_UTIL_BPS utilization
   //   SOUNDING — reserved; configuring it refuses to start (parseMarketMode throws)
   //   RETIRED  — the bot never touches the market
   // From MODE_* env vars, validated against the enum (parseMarketMode throws on anything else).
@@ -79,7 +89,7 @@ export interface MarketConfig {
 
 // The bands-mode market roles. Kept as a value list (not just the MarketMode type) so env
 // input can be validated against it at startup.
-const MARKET_MODES: readonly MarketMode[] = ['STEERED', 'PRIMARY', 'SOUNDING', 'RETIRED'];
+const MARKET_MODES: readonly MarketMode[] = ['STEERED', 'PRIMARY', 'WINDING_DOWN', 'SOUNDING', 'RETIRED'];
 
 /**
  * Parse a bands-mode market mode from a raw MODE_* env value.
@@ -100,7 +110,7 @@ export function parseMarketMode(raw: string | undefined, defaultMode: MarketMode
     throw new Error(`${label} must be one of ${MARKET_MODES.join(', ')}, got "${raw}"`);
   }
   if (trimmed === 'SOUNDING') {
-    throw new Error(`${label}=SOUNDING is not implemented — use STEERED, PRIMARY or RETIRED`);
+    throw new Error(`${label}=SOUNDING is not implemented — use STEERED, PRIMARY, WINDING_DOWN or RETIRED`);
   }
   return trimmed;
 }
@@ -116,10 +126,11 @@ function parseOptionalBps(raw: string | undefined, label: string): number | unde
 }
 
 /**
- * Parse an optional bands-mode cap amount (whole USDS -> 18-dec). Unset -> undefined;
- * any present value must be a canonical non-negative whole number (0 allowed).
+ * Parse an optional bands-mode amount env (CAP_<MARKET>_USDS, SEED_<MARKET>_USDS; whole
+ * USDS -> 18-dec). Unset -> undefined; any present value must be a canonical
+ * non-negative whole number (0 allowed).
  */
-function parseOptionalCapUsds(raw: string | undefined, label: string): bigint | undefined {
+function parseOptionalUsds(raw: string | undefined, label: string): bigint | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
@@ -146,10 +157,11 @@ export function computeMarketCap(market: MarketConfig, totalAssets: bigint): big
 /**
  * Startup validation of the market table for bands mode. Throws (refuses to start) when:
  *   - more than one market is PRIMARY — the priority carve is defined for one market;
- *   - a non-RETIRED market sets neither CAP_<MARKET>_USDS nor CAP_<MARKET>_BPS — without
- *     a cap the market has no breach line, so the priority-withdrawal safety net would be
- *     silently unarmed while the operator believes it is on. The PT-sUSDS fallback to
- *     PT_SUSDS_ABSOLUTE_CAP_USDS does not count: the cap must be set explicitly.
+ *   - a STEERED or PRIMARY market sets neither CAP_<MARKET>_USDS nor CAP_<MARKET>_BPS —
+ *     without a cap the market has no breach line, so the priority-withdrawal safety net
+ *     would be silently unarmed while the operator believes it is on. The PT-sUSDS
+ *     fallback to PT_SUSDS_ABSOLUTE_CAP_USDS does not count: the cap must be set
+ *     explicitly. RETIRED and WINDING_DOWN markets need none: neither ever deposits.
  */
 export function validateBandsMarkets(marketTable: readonly MarketConfig[]): void {
   const primaries = marketTable.filter(m => m.mode === 'PRIMARY');
@@ -159,7 +171,7 @@ export function validateBandsMarkets(marketTable: readonly MarketConfig[]): void
     );
   }
   const uncapped = marketTable.filter(
-    m => m.mode !== 'RETIRED' && m.capUsds === undefined && m.capBps === undefined);
+    m => (m.mode === 'STEERED' || m.mode === 'PRIMARY') && m.capUsds === undefined && m.capBps === undefined);
   if (uncapped.length > 0) {
     throw new Error(
       `${uncapped.map(m => m.name).join(', ')}: STEERED/PRIMARY but no cap configured — ` +
@@ -169,22 +181,74 @@ export function validateBandsMarkets(marketTable: readonly MarketConfig[]): void
   }
 }
 
+/** Whether the bot keeps a seed in the market: a positive seed on a STEERED or PRIMARY market. */
+function isSeeded(market: MarketConfig): boolean {
+  return (market.mode === 'STEERED' || market.mode === 'PRIMARY')
+    && market.seedUsds !== undefined && market.seedUsds > 0n;
+}
+
 /**
- * Startup validation of the market table for bps mode: PRIMARY has no meaning there,
- * so a market configured as PRIMARY is a misdirected bands-mode config — refuse to start
- * rather than silently steer it by static bps.
+ * Startup validation of the bands-mode seeds. Throws (refuses to start) when a seeded
+ * market's SEED_<MARKET>_USDS is:
+ *   - above its amount cap (CAP_<MARKET>_USDS, else the bps-mode absoluteCap) — the
+ *     seed could never be reached, and a mistyped seed (an extra zero) would fill the
+ *     market to its cap instead of to the amount the operator meant;
+ *   - under `minBandActionUsds` — the gap from an empty market would never clear the
+ *     min action, so the seed would sit in the config and never be deposited.
+ * A share cap (CAP_<MARKET>_BPS) moves with totalAssets and is not checked here: when
+ * it falls under the seed, the cap wins at run time.
  */
-export function validateBpsMarkets(marketTable: readonly MarketConfig[]): void {
-  const primaries = marketTable.filter(m => m.mode === 'PRIMARY');
-  if (primaries.length > 0) {
+export function validateSeeds(marketTable: readonly MarketConfig[], minBandActionUsds: bigint): void {
+  const seeded = marketTable.filter(isSeeded);
+  const overCap = seeded.filter(m => {
+    const amountCap = m.capUsds ?? m.absoluteCap;
+    return amountCap !== undefined && m.seedUsds! > amountCap;
+  });
+  if (overCap.length > 0) {
     throw new Error(
-      `${primaries.map(m => m.name).join(', ')} are PRIMARY, which only exists in bands mode — ` +
-      `set ALLOCATION_MODE=bands or MODE_<MARKET>=STEERED`
+      `${overCap.map(m => m.name).join(', ')}: SEED_<MARKET>_USDS is above the market's amount cap — ` +
+      `the seed could never be reached. Lower the seed or raise CAP_<MARKET>_USDS.`
+    );
+  }
+  const unreachable = seeded.filter(m => m.seedUsds! < minBandActionUsds);
+  if (unreachable.length > 0) {
+    throw new Error(
+      `${unreachable.map(m => m.name).join(', ')}: SEED_<MARKET>_USDS is under MIN_BAND_ACTION_USDS ` +
+      `(${minBandActionUsds / 10n ** 18n} USDS) — the deposit that opens the market would never clear ` +
+      `the min action. Raise the seed or set it to 0.`
     );
   }
 }
 
-// Most markets use 86% LLTV per BA Labs recommendation (02/02/2026). PT-sUSDS/USDS uses 91.5%.
+/**
+ * One warning line per market whose seed is set but has no effect in its mode, for
+ * the executor to log at startup: a RETIRED market is never touched and a WINDING_DOWN
+ * one is only withdrawn from, so neither is seeded. Ignoring the seed (rather than
+ * refusing to start) lets a market move to WINDING_DOWN with a single env change. Pure:
+ * the caller decides how to surface the lines.
+ */
+export function ignoredSeedWarnings(marketTable: readonly MarketConfig[]): string[] {
+  return marketTable
+    .filter(m => m.seedUsds !== undefined && m.seedUsds > 0n && !isSeeded(m))
+    .map(m => `${m.name}: SEED_<MARKET>_USDS is set but the market is ${m.mode} — ignored (a seed is kept in STEERED and PRIMARY markets only)`);
+}
+
+/**
+ * Startup validation of the market table for bps mode: PRIMARY and WINDING_DOWN have
+ * no meaning there, so a market configured as either is a misdirected bands-mode
+ * config — refuse to start rather than silently steer it by static bps.
+ */
+export function validateBpsMarkets(marketTable: readonly MarketConfig[]): void {
+  const bandsOnly = marketTable.filter(m => m.mode === 'PRIMARY' || m.mode === 'WINDING_DOWN');
+  if (bandsOnly.length > 0) {
+    throw new Error(
+      `${bandsOnly.map(m => `${m.name} (${m.mode})`).join(', ')}: PRIMARY and WINDING_DOWN only exist in ` +
+      `bands mode — set ALLOCATION_MODE=bands or MODE_<MARKET>=STEERED`
+    );
+  }
+}
+
+// Most markets use 86% LLTV per BA Labs recommendation (02/02/2026). Both PT-sUSDS markets use 91.5%.
 const LLTV_86_PERCENT = '860000000000000000';
 const LLTV_91_5_PERCENT = '915000000000000000';
 
@@ -192,6 +256,9 @@ const LLTV_91_5_PERCENT = '915000000000000000';
 const EXISTING_STUSDS_ORACLE = '0x0A976226d113B67Bd42D672Ac9f83f92B44b454C';
 // PT-sUSDS/USDS market oracle (MorphoChainlinkOracleV2). See soterlabs/morpho-market-pt-susds.
 const PT_SUSDS_ORACLE = '0xda5901EF31ecAFa6561B2e56B4997FAdd3dB4646';
+// PT-sUSDS-27MAY2027/USDS market oracle (MorphoChainlinkOracleV2), the market that
+// succeeds PT-sUSDS/USDS (PT-sUSDS-26NOV2026, matured).
+const PT_SUSDS_27MAY2027_ORACLE = '0x9b41aF43AdBeBf0370b0C0c9b157d5bc80432E84';
 
 // PT-sUSDS/USDS absolute allocation cap (5M USDS), enforced off-chain by the bot. When the
 // market's bps target exceeds this, PT-sUSDS is held at 5M and the overflow is split equally
@@ -205,8 +272,9 @@ const WETH_MAX_UTILIZATION_BPS = parseTargetBps(process.env.WETH_MAX_UTILIZATION
 
 // Per-market target defaults (basis points). Override via env vars. Current scheme retires
 // stUSDS and WETH to 0% and splits the 20% allocated target across cbBTC/wstETH/PT-sUSDS
-// (~6.66% each: 667/667/666, so the five-market sum is exactly 2000). PT-sUSDS
-// is additionally bounded by its 5M absolute cap, with overflow going to cbBTC and wstETH.
+// (~6.66% each: 667/667/666, so the table's sum is exactly 2000; PT-sUSDS-27MAY2027
+// defaults to 0). PT-sUSDS is additionally bounded by its 5M absolute cap, with overflow
+// going to cbBTC and wstETH.
 export const markets: MarketConfig[] = [
   {
     name: 'stUSDS/USDS',
@@ -216,8 +284,9 @@ export const markets: MarketConfig[] = [
     targetBps: parseTargetBps(process.env.TARGET_STUSDS_BPS, 0, 'TARGET_STUSDS_BPS'),
     mode: parseMarketMode(process.env.MODE_STUSDS, 'RETIRED', 'MODE_STUSDS'),
     rateMarginBps: parseOptionalBps(process.env.RATE_MARGIN_STUSDS_BPS, 'RATE_MARGIN_STUSDS_BPS'),
-    capUsds: parseOptionalCapUsds(process.env.CAP_STUSDS_USDS, 'CAP_STUSDS_USDS'),
+    capUsds: parseOptionalUsds(process.env.CAP_STUSDS_USDS, 'CAP_STUSDS_USDS'),
     capBps: parseOptionalBps(process.env.CAP_STUSDS_BPS, 'CAP_STUSDS_BPS'),
+    seedUsds: parseOptionalUsds(process.env.SEED_STUSDS_USDS, 'SEED_STUSDS_USDS'),
   },
   {
     name: 'cbBTC/USDS',
@@ -228,8 +297,9 @@ export const markets: MarketConfig[] = [
     overflowReceiver: true,
     mode: parseMarketMode(process.env.MODE_CBBTC, 'STEERED', 'MODE_CBBTC'),
     rateMarginBps: parseOptionalBps(process.env.RATE_MARGIN_CBBTC_BPS, 'RATE_MARGIN_CBBTC_BPS'),
-    capUsds: parseOptionalCapUsds(process.env.CAP_CBBTC_USDS, 'CAP_CBBTC_USDS'),
+    capUsds: parseOptionalUsds(process.env.CAP_CBBTC_USDS, 'CAP_CBBTC_USDS'),
     capBps: parseOptionalBps(process.env.CAP_CBBTC_BPS, 'CAP_CBBTC_BPS'),
+    seedUsds: parseOptionalUsds(process.env.SEED_CBBTC_USDS, 'SEED_CBBTC_USDS'),
   },
   {
     name: 'wstETH/USDS',
@@ -240,8 +310,9 @@ export const markets: MarketConfig[] = [
     overflowReceiver: true,
     mode: parseMarketMode(process.env.MODE_WSTETH, 'STEERED', 'MODE_WSTETH'),
     rateMarginBps: parseOptionalBps(process.env.RATE_MARGIN_WSTETH_BPS, 'RATE_MARGIN_WSTETH_BPS'),
-    capUsds: parseOptionalCapUsds(process.env.CAP_WSTETH_USDS, 'CAP_WSTETH_USDS'),
+    capUsds: parseOptionalUsds(process.env.CAP_WSTETH_USDS, 'CAP_WSTETH_USDS'),
     capBps: parseOptionalBps(process.env.CAP_WSTETH_BPS, 'CAP_WSTETH_BPS'),
+    seedUsds: parseOptionalUsds(process.env.SEED_WSTETH_USDS, 'SEED_WSTETH_USDS'),
   },
   {
     name: 'PT-sUSDS/USDS',
@@ -252,8 +323,9 @@ export const markets: MarketConfig[] = [
     absoluteCap: PT_SUSDS_ABSOLUTE_CAP,
     mode: parseMarketMode(process.env.MODE_PTSUSDS, 'STEERED', 'MODE_PTSUSDS'),
     rateMarginBps: parseOptionalBps(process.env.RATE_MARGIN_PTSUSDS_BPS, 'RATE_MARGIN_PTSUSDS_BPS'),
-    capUsds: parseOptionalCapUsds(process.env.CAP_PTSUSDS_USDS, 'CAP_PTSUSDS_USDS'),
+    capUsds: parseOptionalUsds(process.env.CAP_PTSUSDS_USDS, 'CAP_PTSUSDS_USDS'),
     capBps: parseOptionalBps(process.env.CAP_PTSUSDS_BPS, 'CAP_PTSUSDS_BPS'),
+    seedUsds: parseOptionalUsds(process.env.SEED_PTSUSDS_USDS, 'SEED_PTSUSDS_USDS'),
   },
   {
     name: 'WETH/USDS',
@@ -264,8 +336,23 @@ export const markets: MarketConfig[] = [
     maxUtilizationBps: WETH_MAX_UTILIZATION_BPS,
     mode: parseMarketMode(process.env.MODE_WETH, 'RETIRED', 'MODE_WETH'),
     rateMarginBps: parseOptionalBps(process.env.RATE_MARGIN_WETH_BPS, 'RATE_MARGIN_WETH_BPS'),
-    capUsds: parseOptionalCapUsds(process.env.CAP_WETH_USDS, 'CAP_WETH_USDS'),
+    capUsds: parseOptionalUsds(process.env.CAP_WETH_USDS, 'CAP_WETH_USDS'),
     capBps: parseOptionalBps(process.env.CAP_WETH_BPS, 'CAP_WETH_BPS'),
+    seedUsds: parseOptionalUsds(process.env.SEED_WETH_USDS, 'SEED_WETH_USDS'),
+  },
+  // Appended last so the existing markets keep their indices in traces. RETIRED and a
+  // zero bps target until the operator opts in: shipping the row moves no funds.
+  {
+    name: 'PT-sUSDS-27MAY2027/USDS',
+    collateral: '0x49080d5e26227B5c98e0662A7498A9Dd60c56b06' as Address,
+    oracle: (process.env.ORACLE_PTSUSDS27MAY2027 || PT_SUSDS_27MAY2027_ORACLE) as Address,
+    lltv: BigInt(process.env.LLTV_PTSUSDS27MAY2027 || LLTV_91_5_PERCENT),
+    targetBps: parseTargetBps(process.env.TARGET_PTSUSDS27MAY2027_BPS, 0, 'TARGET_PTSUSDS27MAY2027_BPS'),
+    mode: parseMarketMode(process.env.MODE_PTSUSDS27MAY2027, 'RETIRED', 'MODE_PTSUSDS27MAY2027'),
+    rateMarginBps: parseOptionalBps(process.env.RATE_MARGIN_PTSUSDS27MAY2027_BPS, 'RATE_MARGIN_PTSUSDS27MAY2027_BPS'),
+    capUsds: parseOptionalUsds(process.env.CAP_PTSUSDS27MAY2027_USDS, 'CAP_PTSUSDS27MAY2027_USDS'),
+    capBps: parseOptionalBps(process.env.CAP_PTSUSDS27MAY2027_BPS, 'CAP_PTSUSDS27MAY2027_BPS'),
+    seedUsds: parseOptionalUsds(process.env.SEED_PTSUSDS27MAY2027_USDS, 'SEED_PTSUSDS27MAY2027_USDS'),
   },
 ];
 

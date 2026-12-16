@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { parseEther } from 'viem';
-import { reconcileToVaultLimits, type ReconcileMarket } from './reconcile.js';
+import { priorityDepositOrder, reconcileToVaultLimits, type ReconcileMarket } from './reconcile.js';
 
 // Production-scale vault: 35M totalAssets -> sleeve cap 20% = 7M, floor 15% = 5.25M.
 const TOTAL_ASSETS = parseEther('35000000');
@@ -12,6 +12,8 @@ function wish(overrides: Partial<ReconcileMarket> & { index: number }): Reconcil
     delta: 0n,
     priority: false,
     primary: false,
+    floorExempt: false,
+    seed: false,
     bandUtilBps: 9300,
     totalSupplyAssets: parseEther('4200000'),
     totalBorrowAssets: parseEther('3720000'),
@@ -393,6 +395,176 @@ describe('priority deposit carve (PRIMARY market) over the 20% cap', () => {
 });
 
 /**
+ * Seed deposit into a market nobody supplies to or borrows from yet: a priority wish
+ * with no band, earning a zero spot rate — waterfilling would never pick it.
+ */
+function seedWish(overrides: Partial<ReconcileMarket> & { index: number }): ReconcileMarket {
+  return wish({
+    name: 'wstETH/USDS',
+    priority: true,
+    seed: true,
+    bandUtilBps: undefined,
+    totalSupplyAssets: 0n,
+    totalBorrowAssets: 0n,
+    ...overrides,
+  });
+}
+
+/** Seed deposit into the PRIMARY market (the new PT-sUSDS market, still empty). */
+function primarySeedWish(overrides: Partial<ReconcileMarket> & { index: number }): ReconcileMarket {
+  return seedWish({ name: 'PT-sUSDS-27MAY2027/USDS', primary: true, ...overrides });
+}
+
+describe('seed deposits over the 20% cap (minimum positions ahead of growth)', () => {
+  it('funds a seed ahead of a heated market although the empty market earns nothing', () => {
+    // Budget 200k (6.8M sleeve, cap 7M).
+    const legs = reconcile([
+      seedWish({ index: 0, delta: parseEther('200000') }),
+      heatedWish({ index: 1, delta: parseEther('500000') }),
+    ], parseEther('6800000'));
+
+    expect(legs[0].delta).toBe(parseEther('200000'));
+    expect(legs[0].note).toBeUndefined();
+    expect(legs[1].delta).toBe(0n);
+  });
+
+  it("serves the PRIMARY market's seed ahead of another market's larger seed", () => {
+    // Budget 300k (6.7M sleeve, cap 7M): the PRIMARY seed takes all of it.
+    const legs = reconcile([
+      seedWish({ index: 0, delta: parseEther('500000') }),
+      primarySeedWish({ index: 1, delta: parseEther('300000') }),
+    ], parseEther('6700000'));
+
+    expect(legs[1].delta).toBe(parseEther('300000'));
+    expect(legs[0].delta).toBe(0n);
+    expect(legs[0].note).toMatch(/seed, served ahead of growth/);
+  });
+
+  it("serves the other markets' seeds from the largest down", () => {
+    // Budget 400k (6.6M sleeve, cap 7M): the 300k seed in full, 100k left for the 200k one.
+    const legs = reconcile([
+      seedWish({ index: 0, delta: parseEther('200000') }),
+      seedWish({ index: 1, name: 'cbBTC/USDS', delta: parseEther('300000') }),
+    ], parseEther('6600000'));
+
+    expect(legs[1].delta).toBe(parseEther('300000'));
+    expect(legs[0].delta).toBe(parseEther('100000'));
+  });
+
+  it("serves another market's seed ahead of the PRIMARY fill above its seed", () => {
+    // Budget 300k (6.7M sleeve, cap 7M): the seed takes it, PRIMARY's growth waits.
+    const legs = reconcile([
+      primaryWish({ index: 0, delta: parseEther('500000') }),
+      seedWish({ index: 1, delta: parseEther('300000') }),
+    ], parseEther('6700000'));
+
+    expect(legs[1].delta).toBe(parseEther('300000'));
+    expect(legs[0].delta).toBe(0n);
+    expect(legs[0].note).toMatch(/priority, served first/);
+  });
+
+  it('gives the PRIMARY fill what the seeds leave, ahead of the waterfill', () => {
+    // Budget 500k (6.5M sleeve, cap 7M): seed 200k, then 300k of the 500k PRIMARY fill.
+    const legs = reconcile([
+      seedWish({ index: 0, delta: parseEther('200000') }),
+      primaryWish({ index: 1, delta: parseEther('500000') }),
+      heatedWish({ index: 2, delta: parseEther('500000') }),
+    ], parseEther('6500000'));
+
+    expect(legs[0].delta).toBe(parseEther('200000'));
+    expect(legs[1].delta).toBe(parseEther('300000'));
+    expect(legs[2].delta).toBe(0n);
+  });
+
+  it('waterfills what the seed and the PRIMARY fill leave', () => {
+    // Budget 500k (6.5M sleeve, cap 7M): 150k + 150k carved, 200k left for the heated market.
+    const legs = reconcile([
+      seedWish({ index: 0, delta: parseEther('150000') }),
+      primaryWish({ index: 1, delta: parseEther('150000') }),
+      heatedWish({ index: 2, delta: parseEther('500000') }),
+    ], parseEther('6500000'));
+
+    expect(legs[0].delta).toBe(parseEther('150000'));
+    expect(legs[1].delta).toBe(parseEther('150000'));
+    expect(legs[2].delta).toBeGreaterThan(parseEther('199999'));
+    expect(legs[2].delta).toBeLessThanOrEqual(parseEther('200000'));
+  });
+
+  it('funds a seed from the room a same-batch withdrawal frees', () => {
+    // The sleeve sits on the 7M cap; another market withdraws 200k on its own wish.
+    const legs = reconcile([
+      seedWish({ index: 0, delta: parseEther('300000') }),
+      wish({ index: 1, delta: -parseEther('200000') }),
+    ], parseEther('7000000'));
+
+    expect(legs[0].delta).toBe(parseEther('200000'));
+    expect(legs[1].delta).toBe(-parseEther('200000'));
+  });
+
+  it('leaves a seed unfunded while the sleeve is full — nothing is withdrawn to make room', () => {
+    const legs = reconcile([
+      seedWish({ index: 0, delta: parseEther('300000') }),
+      wish({ index: 1, delta: 0n }),
+    ], parseEther('7000000'));
+
+    expect(legs[0].delta).toBe(0n);
+    expect(legs[1].delta).toBe(0n);
+  });
+
+  it('passes every seed through untouched when the sleeve fits', () => {
+    // 6M sleeve + 300k + 500k = 6.8M — inside [5.25M, 7M].
+    const legs = reconcile([
+      seedWish({ index: 0, delta: parseEther('300000') }),
+      primarySeedWish({ index: 1, delta: parseEther('500000') }),
+    ], parseEther('6000000'));
+
+    expect(legs[0].delta).toBe(parseEther('300000'));
+    expect(legs[1].delta).toBe(parseEther('500000'));
+  });
+
+  it('drops a seed leg the cap leaves under the min action', () => {
+    // Budget 50k (6.95M sleeve, cap 7M) against the suite's 100k drop threshold.
+    const legs = reconcile([seedWish({ index: 0, delta: parseEther('300000') })], parseEther('6950000'));
+
+    expect(legs[0].delta).toBe(0n);
+    expect(legs[0].note).toMatch(/below min action/);
+  });
+});
+
+describe('priorityDepositOrder', () => {
+  it('lists the PRIMARY seed, the other seeds from the largest down, then the PRIMARY fill', () => {
+    const order = priorityDepositOrder([
+      primaryWish({ index: 0, delta: parseEther('900000') }),
+      seedWish({ index: 1, delta: parseEther('200000') }),
+      seedWish({ index: 2, delta: parseEther('300000') }),
+      primarySeedWish({ index: 3, delta: parseEther('100000') }),
+    ]);
+
+    expect(order.map(m => m.index)).toEqual([3, 2, 1, 0]);
+  });
+
+  it('keeps the input order between two seeds of the same size', () => {
+    const order = priorityDepositOrder([
+      seedWish({ index: 4, delta: parseEther('300000') }),
+      seedWish({ index: 2, delta: parseEther('300000') }),
+    ]);
+
+    expect(order.map(m => m.index)).toEqual([4, 2]);
+  });
+
+  it('leaves out ordinary deposits, holds and priority withdrawals', () => {
+    const order = priorityDepositOrder([
+      heatedWish({ index: 0, delta: parseEther('500000') }),
+      primaryWish({ index: 1, delta: 0n }),
+      wish({ index: 2, priority: true, bandUtilBps: undefined, delta: -parseEther('200000') }),
+      seedWish({ index: 3, delta: parseEther('300000') }),
+    ]);
+
+    expect(order.map(m => m.index)).toEqual([3]);
+  });
+});
+
+/**
  * Cap-breach withdrawal of a STEERED market: no band, priority, judged against the
  * 50k min priority withdrawal.
  */
@@ -528,6 +700,89 @@ describe('priority withdrawals (cap breaches) under the 15% floor', () => {
 
     expect(legs[0].delta).toBe(-parseEther('200000'));
     expect(legs[0].note).toMatch(/priority, served first/);
+  });
+});
+
+describe('wind-down withdrawals (exempt from the 15% floor)', () => {
+  /** A PT-sUSDS/USDS wind-down step at the 94% gear, with its dust-floor drop threshold. */
+  function windDown(overrides: Partial<ReconcileMarket> & { index: number }): ReconcileMarket {
+    return wish({
+      name: 'PT-sUSDS/USDS',
+      floorExempt: true,
+      bandUtilBps: 9400,
+      minActionUsds: parseEther('100'),
+      ...overrides,
+    });
+  }
+
+  it('serves a wind-down withdrawal in full from a sleeve already under the floor', () => {
+    // 3.5M sleeve is 10% of the vault, far under the 5.25M floor.
+    const legs = reconcile([windDown({ index: 0, delta: -parseEther('500000') })], parseEther('3500000'));
+
+    expect(legs[0].delta).toBe(-parseEther('500000'));
+    expect(legs[0].note).toBeUndefined();
+  });
+
+  it('serves a wind-down withdrawal in full when it takes the sleeve through the floor', () => {
+    // 5.4M - 500k = 4.9M, under the 5.25M floor.
+    const legs = reconcile([windDown({ index: 0, delta: -parseEther('500000') })], parseEther('5400000'));
+
+    expect(legs[0].delta).toBe(-parseEther('500000'));
+    expect(legs[0].note).toBeUndefined();
+  });
+
+  it('gives a steering withdrawal only the floor room the wind-down leaves', () => {
+    // 5.6M sleeve, wind-down takes 200k -> 5.4M, 150k above the floor: the 300k
+    // steering wish is cut to 150k and the sleeve lands exactly on 5.25M.
+    const legs = reconcile([
+      windDown({ index: 0, delta: -parseEther('200000') }),
+      wish({ index: 1, delta: -parseEther('300000') }),
+    ], parseEther('5600000'));
+
+    expect(legs[0].delta).toBe(-parseEther('200000'));
+    expect(legs[1].delta).toBe(-parseEther('150000'));
+    expect(legs[1].note).toMatch(/sleeve floor/);
+  });
+
+  it('cuts a steering withdrawal to zero when the wind-down alone takes the sleeve under the floor', () => {
+    // 5.3M sleeve, wind-down takes 200k -> 5.1M: no floor room is left for steering.
+    const legs = reconcile([
+      windDown({ index: 0, delta: -parseEther('200000') }),
+      wish({ index: 1, delta: -parseEther('300000') }),
+    ], parseEther('5300000'));
+
+    expect(legs[0].delta).toBe(-parseEther('200000'));
+    expect(legs[1].delta).toBe(0n);
+  });
+
+  it('leaves both withdrawals alone when together they stay above the floor', () => {
+    // 6.0M - 200k - 300k = 5.5M, above the 5.25M floor.
+    const legs = reconcile([
+      windDown({ index: 0, delta: -parseEther('200000') }),
+      wish({ index: 1, delta: -parseEther('300000') }),
+    ], parseEther('6000000'));
+
+    expect(legs[0].delta).toBe(-parseEther('200000'));
+    expect(legs[1].delta).toBe(-parseEther('300000'));
+  });
+
+  it('credits a wind-down withdrawal to the deposit budget at the 20% cap', () => {
+    // Sleeve at the 7M cap: the 600k leaving the wound-down market funds 600k of the
+    // 900k deposit wish.
+    const legs = reconcile([
+      windDown({ index: 0, delta: -parseEther('600000') }),
+      wish({ index: 1, delta: parseEther('900000'), totalSupplyAssets: parseEther('3600000'), totalBorrowAssets: parseEther('3600000') }),
+    ], parseEther('7000000'));
+
+    expect(legs[0].delta).toBe(-parseEther('600000'));
+    expect(legs[1].delta).toBeGreaterThanOrEqual(parseEther('599999'));
+    expect(legs[1].delta).toBeLessThanOrEqual(parseEther('600000'));
+  });
+
+  it('keeps a 100 USDS wind-down step that the global 100k min action would drop', () => {
+    const legs = reconcile([windDown({ index: 0, delta: -parseEther('100') })], parseEther('6000000'));
+
+    expect(legs[0].delta).toBe(-parseEther('100'));
   });
 });
 

@@ -2,7 +2,8 @@
  * Flagship Vault V2 Allocator Bot
  *
  * This bot steers the 80% idle / 20% allocated strategy for the Flagship USDS Vault
- * across 5 markets: stUSDS, cbBTC, wstETH, PT-sUSDS, WETH (all with USDS as loan token).
+ * across 6 markets: stUSDS, cbBTC, wstETH, PT-sUSDS, WETH, PT-sUSDS-27MAY2027 (all with
+ * USDS as loan token).
  *
  * Two allocation modes, selected by the REQUIRED env var ALLOCATION_MODE:
  *
@@ -16,8 +17,9 @@
  *             (band-controller.ts): each STEERED market is held at the utilization
  *             where its borrow rate equals the on-chain SSR + RATE_MARGIN_BPS (the
  *             Adaptive Curve IRM inverted around the anchor); the PRIMARY market is
- *             filled to its cap but never under its own utilization floor; RETIRED
- *             markets are never touched. The per-market wishes are then
+ *             filled to its cap but never under its own utilization floor; a
+ *             WINDING_DOWN market is only withdrawn from, up to WIND_DOWN_UTIL_BPS
+ *             utilization; RETIRED markets are never touched. The per-market wishes are then
  *             reconciled against the vault-level sleeve limits (reconcile.ts) before
  *             execution. The decision inputs and the resulting rules are logged as one
  *             BAND_TRACE JSON line per run, including a log-only 24h anchor-rate
@@ -45,11 +47,11 @@ import { createHash } from 'node:crypto';
 import { Market, MarketParams } from '@morpho-org/blue-sdk';
 import 'dotenv/config';
 import { computeAllocationActions, computeCapLimit, CAP_HEADROOM_BPS, withCapHeadroom, DUST_FLOOR_USDS, FLOOR_LANDING_MARGIN_USDS, LIQUIDITY_RESERVE_PERCENT, bandsAllocateCeiling, capDeallocationsToLiquidity, validateTargetBpsSum, computeEffectiveTargetAmounts, planDeallocations, planAllocations, capAllocationsToBudget, computeAllocationBudget, type MarketLiquidity, type MarketTargetSpec, type DeallocatePlanItem, type AllocatePlanItem } from './allocation-logic.js';
-import { USDS, IRM_ADAPTIVE, MORPHO_BLUE, SUSDS, markets, morphoBlueAbi, susdsAbi, encodeMarketParams, computeMarketId, computeCollateralCapId, computeAdapterCapId, validateBandsMarkets, validateBpsMarkets } from './market-config.js';
+import { USDS, IRM_ADAPTIVE, MORPHO_BLUE, SUSDS, markets, morphoBlueAbi, susdsAbi, encodeMarketParams, computeMarketId, computeCollateralCapId, computeAdapterCapId, validateBandsMarkets, validateBpsMarkets, validateSeeds, ignoredSeedWarnings } from './market-config.js';
 import { bandsCaps, isDrainToZero, toReconcileMarket } from './band-plan.js';
 import { parseBandConfig, retiredBandEnvWarnings, computeSsrApy, assertSsrSane, type BandConfig } from './band-config.js';
 import { computeBandDecisions, type MarketObservation, type BandDecision } from './band-controller.js';
-import { reconcileToVaultLimits, type ReconcileMarket } from './reconcile.js';
+import { reconcileToVaultLimits, priorityDepositOrder, type ReconcileMarket } from './reconcile.js';
 import { assertBandBatchSafe, type PlannedBatchCall } from './batch-guards.js';
 import { simulateAnchor, anchorPerSecWadToApy, postTradeUtilizationWad } from './anchor-sim.js';
 import { fetchActionHistory, type ActionHistoryClient } from './onchain-history.js';
@@ -177,6 +179,11 @@ if (allocationMode === 'bps') {
 } else {
   // At most one PRIMARY market; every STEERED/PRIMARY market has a cap (its breach line).
   validateBandsMarkets(markets);
+  // A seed must be reachable: at or under its amount cap, at or above the min action.
+  validateSeeds(markets, bandConfig!.minBandActionUsds);
+  // A seed on a market the bot never deposits into is ignored — say so every run, so a
+  // leftover value is not mistaken for a live minimum.
+  for (const warning of ignoredSeedWarnings(markets)) log(`WARNING: ${warning}`);
 
   // A steered market must be addressable: without an oracle its market id cannot be
   // derived, so it would be silently dropped from the run — never observed, never
@@ -493,6 +500,7 @@ interface BandPlan {
   targetAmounts: bigint[];              // reconciled absolute vault target per market
   utilByIndex: (number | undefined)[];  // target utilization each drain is held to (withdrawal clamp)
   drainToZeroByIndex: boolean[];        // zero-cap drains bypass the executor's dust floor
+  depositPriorityOrder: number[];       // markets with a priority deposit, in reconciliation's serving order
   pinnedTotalAssets: bigint;            // the snapshot the targets were computed from
   pinnedPerMarketAssets: bigint[];
   pinnedBlockNumber: bigint;            // for the pre-execution reorg check
@@ -599,6 +607,7 @@ async function computeBandPlan(
       vaultAssets: pinnedPerMarketAssets[i],
       anchorApy: anchorPerSecWadToApy(accruedMarkets[i].rateAtTarget!),
       ...bandsCaps(m, pinnedTotalAssets, collateralCapsWad[i]),
+      seedUsds: m.seedUsds ?? 0n,
       lastAllocateAtSec: hist?.lastAllocateAtSec,
       lastDeallocateAtSec: hist?.lastDeallocateAtSec,
     };
@@ -691,6 +700,7 @@ async function computeBandPlan(
       bandUtilBps: d.bandUtilBps,
       marketCap: observations[d.index].marketCap,
       effectiveCap: observations[d.index].effectiveCap,
+      seedUsds: observations[d.index].seedUsds,
     })),
     reconciled: legs.map(leg => ({
       index: leg.index,
@@ -717,7 +727,9 @@ async function computeBandPlan(
     throw new Error('pinned block has no hash — cannot arm the pre-execution reorg check');
   }
   return {
-    targetAmounts, utilByIndex, drainToZeroByIndex, pinnedTotalAssets, pinnedPerMarketAssets,
+    targetAmounts, utilByIndex, drainToZeroByIndex,
+    depositPriorityOrder: priorityDepositOrder(reconcileInputs).map(m => m.index),
+    pinnedTotalAssets, pinnedPerMarketAssets,
     pinnedBlockNumber: block.number, pinnedBlockHash: block.hash,
   };
 }
@@ -1149,8 +1161,9 @@ async function main() {
       const [totalSupplyAssets, , totalBorrowAssets] = marketStates[i];
       // bps mode: WETH/USDS (and any market with maxUtilizationBps set) is drained only up
       // to its target utilization (93%), waiting above it; others use the flat
-      // supply-reserve cushion. bands mode: the decision's target utilization bounds the
-      // drain instead; an undefined bandUtilBps keeps the flat cushion.
+      // supply-reserve cushion. bands mode: the decision's utilization (a steering
+      // target or the wind-down gear) bounds the drain instead; an undefined bandUtilBps
+      // keeps the flat cushion.
       return {
         marketIndex: a.marketIndex,
         totalSupplyAssets,
@@ -1240,11 +1253,11 @@ async function main() {
   // adapter is at/over cap the budget is ~0, so the bot just deallocates and grows next cycle.
   const allocationBudget = computeAllocationBudget(adapterAllocationCap, freshAdapterAssets, totalDeallocated);
   const plannedTotal = plannedAllocations.reduce((sum, a) => sum + a.amount, 0n);
-  // bands mode funds PRIMARY first: reconciliation served it before the band wishes, and a
-  // pro-rata cut here would hand its budget to STEERED markets. bps mode has no PRIMARY.
-  const primaryIndex = configuredMarkets.findIndex(m => m.mode === 'PRIMARY');
-  const priorityIndex = bandPlan !== undefined && primaryIndex >= 0 ? primaryIndex : undefined;
-  const budgetedAllocations = capAllocationsToBudget(plannedAllocations, allocationBudget, config.minAllocationAmount, priorityIndex);
+  // bands mode funds the priority deposits first, in the order reconciliation served them
+  // (seeds, then the PRIMARY fill): a pro-rata cut here would hand their budget to the
+  // band wishes. bps mode has no priority deposits.
+  const budgetedAllocations = capAllocationsToBudget(
+    plannedAllocations, allocationBudget, config.minAllocationAmount, bandPlan?.depositPriorityOrder);
   if (plannedTotal > allocationBudget) {
     log(`  Allocations limited by adapter cap: wanted ${formatEther(plannedTotal)}, budget ${formatEther(allocationBudget)} (adapter cap ${formatEther(adapterAllocationCap)}, adapter after deallocations ${formatEther(freshAdapterAssets - totalDeallocated)})`);
   }
@@ -1279,6 +1292,7 @@ async function main() {
       maxAllocateUsds: bandConfig!.maxAllocateUsds,
       maxDeallocateUsds: bandConfig!.maxDeallocateUsds,
       marketNames: configuredMarkets.map(m => m.name),
+      windingDownByIndex: configuredMarkets.map(m => m.mode === 'WINDING_DOWN'),
     });
   }
 

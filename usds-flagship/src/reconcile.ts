@@ -6,13 +6,16 @@
  * allocated sleeve (sum of market positions) must end the batch inside
  * [sleeveFloorBps, sleeveCapBps] of totalAssets. Both limits are hard and are checked
  * on the post-batch state; at most one side can be short of budget. On each side the
- * PRIORITY wishes (the PRIMARY market's deposit, cap-breach withdrawals) are served
- * first, off the top of the budget; the ordinary wishes share what is left:
+ * PRIORITY wishes (seed deposits, the PRIMARY market's fill, cap-breach withdrawals)
+ * are served first, off the top of the budget; the ordinary wishes share what is left:
  *
- *   - deposits exceed the cap  -> the priority deposit is carved out first, then
- *     waterfilling: fill the highest-earning markets down to a common spot supply APY
- *     level, so no dollar of the remaining budget could be moved to a better market.
- *     The deposit budget credits same-batch withdrawals.
+ *   - deposits exceed the cap  -> the priority deposits are carved out first, minimum
+ *     positions ahead of growth (the PRIMARY market's seed, the other markets' seeds
+ *     from the largest down, then the PRIMARY fill), then waterfilling: fill the
+ *     highest-earning markets down to a common spot supply APY level, so no dollar of
+ *     the remaining budget could be moved to a better market. The deposit budget
+ *     credits same-batch withdrawals — the room a seed takes is room that was free or
+ *     freed by a wish of its own; nothing is withdrawn to make room for one.
  *
  *   - withdrawals break the floor (raised by the landing margin, see
  *     floorMarginUsds) -> priority withdrawals are served first (the PRIMARY
@@ -22,6 +25,13 @@
  *     u* = pooledBorrow / (pooledSupply - budget), so every market in it heats at
  *     the same tempo; shallower tiers wait. The withdrawal budget credits same-batch
  *     deposits.
+ *
+ * A wind-down withdrawal (floorExempt) stands outside the floor: it is never cut, and
+ * the floor budget of the other withdrawals is counted on the sleeve it leaves behind —
+ * so a market being exited empties whatever the sleeve holds, while nothing else may
+ * push the sleeve under the floor, or further under it. Cap-breach withdrawals are no
+ * exception: they are paid from the floor room the wind-down leaves, and wait when it
+ * leaves none.
  *
  * Legs smaller than their drop threshold (minActionUsds, or the market's own
  * minActionUsds override) are dropped at the end. PURE: no RPC, no env.
@@ -49,12 +59,28 @@ export interface ReconcileMarket {
   /** Wished vault delta from the band decision: > 0 deposit, < 0 withdrawal, 0 no action. */
   delta: bigint;
   /**
-   * Served before the ordinary wishes on its side: a PRIMARY deposit (carved off the
-   * budget before waterfilling) or a cap-breach withdrawal (paid before the band tiers).
+   * Served before the ordinary wishes on its side: a seed deposit or the PRIMARY fill
+   * (carved off the budget before waterfilling), or a cap-breach withdrawal (paid
+   * before the band tiers).
    */
   priority: boolean;
-  /** The PRIMARY market: its priority withdrawal is paid ahead of the other ones. */
+  /**
+   * The PRIMARY market: among the priority wishes of one kind its seed deposit, and
+   * its cap-breach withdrawal, are served ahead of the other markets'.
+   */
   primary: boolean;
+  /**
+   * A priority deposit that tops the position back up to the market's seed. Seeds are
+   * served ahead of the PRIMARY fill: every market's minimum position comes before any
+   * market's growth.
+   */
+  seed: boolean;
+  /**
+   * A market being wound down: its withdrawal is never cut by the sleeve floor. The
+   * floor keeps capital at work in the markets the vault stays in; it must not pin
+   * capital in the one market the vault is leaving.
+   */
+  floorExempt: boolean;
   /** Target utilization behind a non-priority withdrawal (tier key for the floor cut). */
   bandUtilBps?: number;
   /** Drop threshold for this market's final leg; defaults to the global minActionUsds. */
@@ -153,17 +179,45 @@ function waterfillDeposits(deposits: ReconcileMarket[], budget: bigint): Map<num
 }
 
 /**
- * Cut deposit wishes to `budget`: the priority deposit (the PRIMARY market) is served
- * first, up to the whole budget, and never ranked by its spot rate — it is the
- * vault's declared destination, not a yield pick. The rest of the budget is
- * waterfilled across the ordinary deposits. Returns the final deposit per market
- * index; the sum never exceeds the budget.
+ * Where a priority deposit stands in the serving order: the PRIMARY market's seed,
+ * the other markets' seeds, then the PRIMARY fill.
+ */
+function priorityDepositRank(m: ReconcileMarket): number {
+  if (!m.seed) return 2;
+  return m.primary ? 0 : 1;
+}
+
+/**
+ * The priority deposits among `markets`, in the order they are served when the budget
+ * cannot cover every deposit: by priorityDepositRank, the largest first within a rank
+ * (input order on a tie). Exported so the executor's own budget cut, taken on fresh
+ * reads, follows the same order.
+ */
+export function priorityDepositOrder(markets: readonly ReconcileMarket[]): ReconcileMarket[] {
+  return markets
+    .filter(m => m.priority && m.delta > 0n)
+    .sort((a, b) => {
+      const byRank = priorityDepositRank(a) - priorityDepositRank(b);
+      if (byRank !== 0) return byRank;
+      return a.delta > b.delta ? -1 : a.delta < b.delta ? 1 : 0;
+    });
+}
+
+/**
+ * Cut deposit wishes to `budget`: the priority deposits are served first, in
+ * priorityDepositOrder, each up to what is left, and never ranked by their spot rate —
+ * a seed is a minimum the operator set and the PRIMARY market is the vault's declared
+ * destination, neither is a yield pick. The rest of the budget is waterfilled across
+ * the ordinary deposits. Returns the final deposit per market index; the sum never
+ * exceeds the budget.
  */
 function cutDeposits(deposits: ReconcileMarket[], budget: bigint): Map<number, bigint> {
-  const priority = deposits.filter(m => m.priority);
-  if (priority.length > 1) {
+  const priority = priorityDepositOrder(deposits);
+  const aboveSeed = priority.filter(m => !m.seed);
+  if (aboveSeed.length > 1) {
     throw new Error(
-      `${priority.map(m => m.name).join(', ')} all carry priority deposits — the carve is defined for one market`
+      `${aboveSeed.map(m => m.name).join(', ')} all carry priority deposits above a seed — ` +
+      `that carve is defined for one market, the PRIMARY one`
     );
   }
   const result = new Map<number, bigint>();
@@ -327,8 +381,10 @@ export function reconcileToVaultLimits(args: {
 
   const deposits = markets.filter(m => m.delta > 0n);
   const withdrawals = markets.filter(m => m.delta < 0n);
+  const cuttableWithdrawals = withdrawals.filter(m => !m.floorExempt);
   const depositTotal = deposits.reduce((sum, m) => sum + m.delta, 0n);
   const withdrawalTotal = withdrawals.reduce((sum, m) => sum - m.delta, 0n);
+  const exemptTotal = withdrawals.filter(m => m.floorExempt).reduce((sum, m) => sum - m.delta, 0n);
   const sleeveAfter = sleeveUsds + depositTotal - withdrawalTotal;
 
   const cap = (totalAssets * BigInt(sleeveCapBps)) / 10000n;
@@ -343,13 +399,13 @@ export function reconcileToVaultLimits(args: {
       legs[i].delta = fills.get(m.index)!;
       if (legs[i].delta < m.delta) {
         legs[i].note = `deposit cut from ${fmtUsds(m.delta)} by the ${sleeveCapBps} bps sleeve cap` +
-          (m.priority ? ' (priority, served first)' : ' (waterfilled)');
+          (m.seed ? ' (seed, served ahead of growth)' : m.priority ? ' (priority, served first)' : ' (waterfilled)');
       }
     });
   } else if (sleeveAfter < floor) {
-    const cuts = cutWithdrawals(withdrawals, sleeveUsds - floor + depositTotal);
+    const cuts = cutWithdrawals(cuttableWithdrawals, sleeveUsds - exemptTotal - floor + depositTotal);
     markets.forEach((m, i) => {
-      if (m.delta >= 0n) return;
+      if (m.delta >= 0n || m.floorExempt) return;
       legs[i].delta = cuts.get(m.index)!;
       if (legs[i].delta > m.delta) {
         legs[i].note = `withdrawal cut from ${fmtUsds(-m.delta)} by the ${sleeveFloorBps} bps sleeve floor` +

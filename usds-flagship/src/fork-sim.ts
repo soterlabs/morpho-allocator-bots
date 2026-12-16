@@ -29,11 +29,11 @@ import { createPublicClient, http, encodeFunctionData, formatEther, parseEther, 
 import { Market, MarketParams } from '@morpho-org/blue-sdk';
 import {
   USDS, IRM_ADAPTIVE, MORPHO_BLUE, SUSDS, markets, morphoBlueAbi, susdsAbi,
-  encodeMarketParams, computeMarketId, computeCollateralCapId, computeAdapterCapId, validateBandsMarkets,
+  encodeMarketParams, computeMarketId, computeCollateralCapId, computeAdapterCapId, validateBandsMarkets, validateSeeds, ignoredSeedWarnings,
 } from './market-config.js';
 import { parseBandConfig, retiredBandEnvWarnings, computeSsrApy, assertSsrSane } from './band-config.js';
 import { computeBandDecisions, type BandDecision, type MarketObservation } from './band-controller.js';
-import { reconcileToVaultLimits, type ReconcileMarket } from './reconcile.js';
+import { reconcileToVaultLimits, priorityDepositOrder, type ReconcileMarket } from './reconcile.js';
 import { assertBandBatchSafe, type PlannedBatchCall } from './batch-guards.js';
 import { anchorPerSecWadToApy } from './anchor-sim.js';
 import { borrowApyAtUtilization } from './irm-curve.js';
@@ -69,6 +69,8 @@ const DEPOSITOR = '0x1111111111111111111111111111111111111111' as Address;
 const cfg = parseBandConfig(process.env);
 for (const warning of retiredBandEnvWarnings(process.env)) console.warn(`WARNING: ${warning}`);
 validateBandsMarkets(markets);
+validateSeeds(markets, cfg.minBandActionUsds);
+for (const warning of ignoredSeedWarnings(markets)) console.warn(`WARNING: ${warning}`);
 
 interface TenderlyCreds { key: string; account: string; project: string }
 
@@ -325,14 +327,14 @@ function printState(label: string, s: Snapshot) {
   const sleeveBps = s.totalAssets > 0n ? Number((sleeve * 10000n) / s.totalAssets) : 0;
   console.log(`\n${label} — block ${s.blockNumber}, ${new Date(s.tsSec * 1000).toISOString()}`);
   console.log(`  SSR ${fmtPct(s.ssrApy)} | totalAssets ${fmtM(s.totalAssets)} | sleeve ${fmtM(sleeve)} (${(sleeveBps / 100).toFixed(2)}%) | idle ${fmtM(s.totalAssets - sleeve)}`);
-  console.log('  market            mode     supply     borrow     util     anchor   borrowAPY  position');
+  console.log('  market                    mode          supply     borrow     util     anchor   borrowAPY  position');
   markets.forEach((m, i) => {
     const utilWad = s.supply[i] > 0n ? (s.borrow[i] * 10n ** 18n) / s.supply[i] : 0n;
     const util = Number(utilWad / 10n ** 12n) / 1e4;
     // The rate borrowers pay right now — the number the controller aims at SSR + margin.
     const borrowApy = s.anchorApy[i] > 0 ? fmtPct(borrowApyAtUtilization(s.anchorApy[i], utilWad)) : 'n/a';
     console.log(
-      `  ${m.name.padEnd(16)}  ${m.mode.padEnd(7)}  ${fmtM(s.supply[i]).padStart(8)}  ${fmtM(s.borrow[i]).padStart(8)}  ` +
+      `  ${m.name.padEnd(24)}  ${m.mode.padEnd(12)}  ${fmtM(s.supply[i]).padStart(8)}  ${fmtM(s.borrow[i]).padStart(8)}  ` +
       `${util.toFixed(2).padStart(6)}%  ${fmtPct(s.anchorApy[i]).padStart(7)}  ${borrowApy.padStart(8)}  ${fmtM(s.vaultAssets[i]).padStart(8)}`
     );
   });
@@ -355,6 +357,7 @@ function planCycle(s: Snapshot): { decisions: BandDecision[]; calls: PlannedCall
     vaultAssets: s.vaultAssets[i],
     anchorApy: s.anchorApy[i],
     ...bandsCaps(m, s.totalAssets, s.collateralCapWad[i]),
+    seedUsds: m.seedUsds ?? 0n,
     lastAllocateAtSec: actionLedger.get(i)?.lastAllocateAtSec,
     lastDeallocateAtSec: actionLedger.get(i)?.lastDeallocateAtSec,
   }));
@@ -378,14 +381,14 @@ function planCycle(s: Snapshot): { decisions: BandDecision[]; calls: PlannedCall
 
   console.log('\n  decisions:');
   decisions.forEach(d => {
-    console.log(`    ${markets[d.index].name.padEnd(16)} ${d.rule}`);
+    console.log(`    ${markets[d.index].name.padEnd(24)} ${d.rule}`);
     d.reasons.forEach(r => console.log(`      - ${r}`));
   });
   console.log('  reconciled legs:');
   legs.forEach(leg => {
     const sign = leg.delta < 0n ? '-' : '+';
     const abs = leg.delta < 0n ? -leg.delta : leg.delta;
-    console.log(`    ${markets[leg.index].name.padEnd(16)} ${sign}${formatEther(abs)} USDS${leg.note ? `  (${leg.note})` : ''}`);
+    console.log(`    ${markets[leg.index].name.padEnd(24)} ${sign}${formatEther(abs)} USDS${leg.note ? `  (${leg.note})` : ''}`);
   });
 
   // Deallocations first, liquidity-capped exactly like the executor: a drain may not
@@ -420,8 +423,8 @@ function planCycle(s: Snapshot): { decisions: BandDecision[]; calls: PlannedCall
   const adapterCap = adapterCapLimit - adapterCapLimit * CAP_HEADROOM_BPS / 10000n;
   const budget = computeAllocationBudget(adapterCap, s.adapterAssets, totalDeallocated);
   const growWishes = legs.filter(l => l.delta > 0n).map(l => ({ marketIndex: l.index, amount: l.delta }));
-  const primaryIndex = markets.findIndex(m => m.mode === 'PRIMARY');
-  const grows = capAllocationsToBudget(growWishes, budget, cfg.minBandActionUsds, primaryIndex >= 0 ? primaryIndex : undefined);
+  const grows = capAllocationsToBudget(
+    growWishes, budget, cfg.minBandActionUsds, priorityDepositOrder(reconcileInputs).map(m => m.index));
   const wishedGrow = growWishes.reduce((sum, g) => sum + g.amount, 0n);
   const grantedGrow = grows.reduce((sum, g) => sum + g.amount, 0n);
   if (grantedGrow < wishedGrow) {
@@ -446,6 +449,7 @@ async function executeCalls(calls: PlannedCall[], legDeltas: bigint[], s: Snapsh
     maxAllocateUsds: cfg.maxAllocateUsds,
     maxDeallocateUsds: cfg.maxDeallocateUsds,
     marketNames: markets.map(m => m.name),
+    windingDownByIndex: markets.map(m => m.mode === 'WINDING_DOWN'),
   });
 
   for (const call of calls) {

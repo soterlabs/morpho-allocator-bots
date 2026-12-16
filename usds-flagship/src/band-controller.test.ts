@@ -54,6 +54,7 @@ function market(overrides: Partial<MarketObservation> = {}): MarketObservation {
     anchorApy: ANCHOR_HEAT_93,
     marketCap: parseEther('10000000'),
     effectiveCap: parseEther('10000000'),
+    seedUsds: 0n,
     ...overrides,
   };
 }
@@ -725,9 +726,9 @@ describe('priority deposit (PRIMARY)', () => {
     expect(d.targetAmount).toBe(parseEther('3000000'));
   });
 
-  it('does not seed a market with no borrow at all', () => {
-    // No demand -> the floor is at supply 0: nothing to fill. A PRIMARY market
-    // bootstraps only once someone borrows from it.
+  it('asks for nothing in a market with no borrow at all and no seed', () => {
+    // No demand -> the floor is at supply 0: nothing to fill. Without a seed a PRIMARY
+    // market gets its first deposit only once someone borrows from it.
     const d = decide(ptPrimary({ totalSupplyAssets: 0n, totalBorrowAssets: 0n, vaultAssets: 0n }));
 
     expect(d.rule).toBe('R-HOLD');
@@ -1066,5 +1067,398 @@ describe('priority withdrawal (cap breach)', () => {
     expect(d.rule).toBe('R-HEAT');
     expect(d.priority).toBe(false);
     expect(d.targetAmount).toBe(parseEther('3900000'));
+  });
+});
+
+describe('wind-down (WINDING_DOWN)', () => {
+  /**
+   * A matured PT-sUSDS/USDS market being exited at the default 94% gear: 2.5M supply,
+   * all of it the vault's, 1.88M still borrowed (util 75.2%). At 94% utilization the
+   * pool must keep 1.88M / 0.94 = 2.0M, so 500k can leave. The curator has zeroed the
+   * on-chain cap (effectiveCap 0); the env cap is still the old 5M.
+   */
+  function windingDown(overrides: Partial<MarketObservation> = {}): MarketObservation {
+    return market({
+      name: 'PT-sUSDS/USDS',
+      mode: 'WINDING_DOWN',
+      totalSupplyAssets: parseEther('2500000'),
+      totalBorrowAssets: parseEther('1880000'),
+      vaultAssets: parseEther('2500000'),
+      anchorApy: 0.0091,
+      marketCap: parseEther('5000000'),
+      effectiveCap: 0n,
+      ...overrides,
+    });
+  }
+
+  it('withdraws what leaves the market at 94% utilization', () => {
+    const d = decide(windingDown());
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(parseEther('2000000'));
+    expect(d.bandUtilBps).toBe(9400);
+    expect(d.priority).toBe(false);
+  });
+
+  it('takes nearly everything out of a market with almost no borrow left', () => {
+    // 96,622 supplied against 1,034 borrowed: 1,034 / 0.94 = 1,100 stays.
+    const d = decide(windingDown({
+      totalSupplyAssets: parseEther('96622'),
+      totalBorrowAssets: parseEther('1034'),
+      vaultAssets: parseEther('96622'),
+    }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(parseEther('1100'));
+  });
+
+  it('empties a market with no borrow left', () => {
+    const d = decide(windingDown({
+      totalSupplyAssets: parseEther('1100'),
+      totalBorrowAssets: 0n,
+      vaultAssets: parseEther('1100'),
+    }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(0n);
+  });
+
+  it('holds a market already at 94% utilization and waits for repayments', () => {
+    const d = decide(windingDown({
+      totalSupplyAssets: parseEther('2000000'),
+      vaultAssets: parseEther('2000000'),
+    }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(parseEther('2000000'));
+    expect(d.reasons.at(-1)).toMatch(/hold, wait for repayments/);
+  });
+
+  it('holds a market that borrowers left above 94% utilization', () => {
+    const d = decide(windingDown({
+      totalSupplyAssets: parseEther('1950000'),
+      vaultAssets: parseEther('1950000'),
+    }));
+
+    expect(d.targetAmount).toBe(parseEther('1950000'));
+  });
+
+  it('follows a repayment that frees exactly the 100 USDS dust floor, far under the 10k min action', () => {
+    // Held at 94% on 2.0M; 94 USDS repaid -> 1,879,906 / 0.94 = 1,999,900 must stay.
+    const d = decide(windingDown({
+      totalSupplyAssets: parseEther('2000000'),
+      totalBorrowAssets: parseEther('1879906'),
+      vaultAssets: parseEther('2000000'),
+    }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(parseEther('1999900'));
+  });
+
+  it('waits when a repayment frees just under the 100 USDS dust floor', () => {
+    // 93 USDS repaid frees 98.9 USDS.
+    const d = decide(windingDown({
+      totalSupplyAssets: parseEther('2000000'),
+      totalBorrowAssets: parseEther('1879907'),
+      vaultAssets: parseEther('2000000'),
+    }));
+
+    expect(d.targetAmount).toBe(parseEther('2000000'));
+  });
+
+  it('withdraws its whole position as a minority supplier (no monopolist gate)', () => {
+    // 300k of the 2.5M pool (12% share): the 500k the gear frees covers all of it.
+    const d = decide(windingDown({ vaultAssets: parseEther('300000') }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(0n);
+  });
+
+  it('clamps the step to the MAX_DEALLOCATE step cap', () => {
+    // 3.5M supply frees 1.5M at 94%; the 1M step cap spreads it over two cycles.
+    const d = decide(windingDown({
+      totalSupplyAssets: parseEther('3500000'),
+      vaultAssets: parseEther('3500000'),
+    }));
+
+    expect(d.targetAmount).toBe(parseEther('2500000'));
+    expect(d.reasons.at(-1)).toMatch(/clamped to step cap MAX_DEALLOCATE 1000000 USDS/);
+  });
+
+  it('follows WIND_DOWN_UTIL_BPS from env, past the UTIL_MAX steering bound', () => {
+    // The 97% gear: 1.94M / 0.97 = 2.0M stays. UTIL_MAX is 95%.
+    const top = parseBandConfig({ MAX_ALLOCATE_USDS: '1000000', MAX_DEALLOCATE_USDS: '1000000', WIND_DOWN_UTIL_BPS: '9700' });
+
+    const d = decideWith(top, windingDown({ totalBorrowAssets: parseEther('1940000') }));
+
+    expect(d.targetAmount).toBe(parseEther('2000000'));
+    expect(d.bandUtilBps).toBe(9700);
+  });
+
+  it('withdraws right after an allocate (no direction cooldown)', () => {
+    const d = decide(windingDown({ lastAllocateAtSec: NOW - 3600 }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(parseEther('2000000'));
+  });
+
+  it('ignores a zero market cap: the gear sizes the withdrawal, not the priority rule', () => {
+    // The cap-breach rule would stop at the 5% reserve (495k); the gear frees 500k.
+    const d = decide(windingDown({ marketCap: 0n }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.priority).toBe(false);
+    expect(d.targetAmount).toBe(parseEther('2000000'));
+  });
+
+  it('never deposits, even with nothing in the market and room under its cap', () => {
+    const d = decide(windingDown({ vaultAssets: 0n, effectiveCap: parseEther('5000000') }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(0n);
+  });
+
+  it('leaves a residue under the 100 USDS dust floor and reports the wind-down as complete', () => {
+    const d = decide(windingDown({
+      totalSupplyAssets: parseEther('99'),
+      totalBorrowAssets: 0n,
+      vaultAssets: parseEther('99'),
+    }));
+
+    expect(d.targetAmount).toBe(parseEther('99'));
+    expect(d.reasons.at(-1)).toMatch(/the wind-down is complete/);
+  });
+
+  it('does not throw on a garbage anchor read (the anchor is never consulted)', () => {
+    const d = decide(windingDown({ anchorApy: Number.NaN }));
+
+    expect(d.targetAmount).toBe(parseEther('2000000'));
+  });
+
+  it('withdraws through a leftover seed: 2.4M configured, 2.0M stays', () => {
+    const d = decide(windingDown({ seedUsds: parseEther('2400000') }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(parseEther('2000000'));
+  });
+
+  it('never tops an emptied market back up to a leftover seed', () => {
+    const d = decide(windingDown({ vaultAssets: 0n, seedUsds: parseEther('1000000'), effectiveCap: parseEther('5000000') }));
+
+    expect(d.rule).toBe('R-WIND-DOWN');
+    expect(d.targetAmount).toBe(0n);
+  });
+});
+
+/**
+ * PT-sUSDS-27MAY2027/USDS on the day it opens, in its PRIMARY role with a 1M seed: an
+ * empty pool — nothing supplied, nothing borrowed — under a 2.04M cap (10% of a 20.4M
+ * vault; the deposit ceiling sits 1 bps under it). 4.08% is the IRM's initial anchor.
+ */
+function newPt(overrides: Partial<MarketObservation> = {}): MarketObservation {
+  return market({
+    index: 5,
+    name: 'PT-sUSDS-27MAY2027/USDS',
+    mode: 'PRIMARY',
+    totalSupplyAssets: 0n,
+    totalBorrowAssets: 0n,
+    vaultAssets: 0n,
+    anchorApy: 0.0408,
+    marketCap: parseEther('2040000'),
+    effectiveCap: parseEther('2039796'),
+    seedUsds: parseEther('1000000'),
+    ...overrides,
+  });
+}
+
+/** The same market once the vault holds `position` of it and nobody else supplies. */
+function newPtHolding(position: string, overrides: Partial<MarketObservation> = {}): MarketObservation {
+  return newPt({ totalSupplyAssets: parseEther(position), vaultAssets: parseEther(position), ...overrides });
+}
+
+describe('seed deposit (STEERED and PRIMARY with a seed)', () => {
+  it('opens an empty PRIMARY market with a priority deposit up to its seed', () => {
+    const d = decide(newPt());
+
+    expect(d.rule).toBe('R-SEED');
+    expect(d.priority).toBe(true);
+    expect(d.bandUtilBps).toBeUndefined();
+    expect(d.targetAmount).toBe(parseEther('1000000'));
+    expect(d.reasons[0]).toBe('position 0 USDS under the seed 1000000 USDS -> deposit the gap (delta +1000000 USDS)');
+  });
+
+  it('tops a PRIMARY position back up to its seed', () => {
+    const d = decide(newPtHolding('400000'));
+
+    expect(d.rule).toBe('R-SEED');
+    expect(d.targetAmount).toBe(parseEther('1000000'));
+  });
+
+  it('holds a PRIMARY market on its seed while nobody borrows', () => {
+    const d = decide(newPtHolding('1000000'));
+
+    expect(d.rule).toBe('R-HOLD');
+    expect(d.priority).toBe(false);
+    expect(d.targetAmount).toBe(parseEther('1000000'));
+  });
+
+  it('fills a seeded PRIMARY market above its seed once its borrow asks for more', () => {
+    // 900k of the 1M seed borrowed (util 90%): the 80% floor sits at supply 1.125M.
+    const d = decide(newPtHolding('1000000', { totalBorrowAssets: parseEther('900000') }));
+
+    expect(d.rule).toBe('R-PRIORITY-DEPOSIT');
+    expect(d.targetAmount).toBe(parseEther('1125000'));
+  });
+
+  it('opens an empty STEERED market with a priority deposit up to its seed', () => {
+    const d = decide(market({
+      totalSupplyAssets: 0n, totalBorrowAssets: 0n, vaultAssets: 0n, seedUsds: parseEther('500000'),
+    }));
+
+    expect(d.rule).toBe('R-SEED');
+    expect(d.priority).toBe(true);
+    expect(d.regime).toBeUndefined();
+    expect(d.targetAmount).toBe(parseEther('500000'));
+  });
+
+  it('tops a STEERED market up to its seed even when its rate already rests on target', () => {
+    // Steering alone would rest; the 4.1M position is 400k short of a 4.5M seed.
+    const d = decide(market({ anchorApy: ANCHOR_RESTING, seedUsds: parseEther('4500000') }));
+
+    expect(d.rule).toBe('R-SEED');
+    expect(d.targetAmount).toBe(parseEther('4500000'));
+  });
+
+  it('does not throw on a garbage anchor read under the seed (the anchor is never consulted)', () => {
+    const d = decide(market({ anchorApy: Number.NaN, seedUsds: parseEther('4500000') }));
+
+    expect(d.rule).toBe('R-SEED');
+    expect(d.targetAmount).toBe(parseEther('4500000'));
+  });
+
+  it('stops at the deposit ceiling when the cap is under the seed', () => {
+    // The vault shrank to 6M: the 10% cap is 600k, the ceiling 1 bps under it.
+    const d = decide(newPt({ marketCap: parseEther('600000'), effectiveCap: parseEther('599940') }));
+
+    expect(d.rule).toBe('R-SEED');
+    expect(d.targetAmount).toBe(parseEther('599940'));
+    expect(d.reasons).toContain('grow clamped to effectiveCap 599940 USDS');
+  });
+
+  it('holds a position sitting on a cap that is under its seed', () => {
+    const d = decide(newPtHolding('800000', { marketCap: parseEther('800000'), effectiveCap: parseEther('799920') }));
+
+    expect(d.rule).toBe('R-HOLD');
+    expect(d.targetAmount).toBe(parseEther('800000'));
+  });
+
+  it('withdraws a position above its cap back to the cap, under the seed', () => {
+    // The cap fell to 800k while the position sat on the 1M seed: a 200k breach.
+    const d = decide(newPtHolding('1000000', { marketCap: parseEther('800000'), effectiveCap: parseEther('799920') }));
+
+    expect(d.rule).toBe('R-PRIORITY-WITHDRAWAL');
+    expect(d.priority).toBe(true);
+    expect(d.targetAmount).toBe(parseEther('800000'));
+  });
+
+  it('deposits a gap of exactly the 10k min action', () => {
+    const d = decide(newPtHolding('990000'));
+
+    expect(d.rule).toBe('R-SEED');
+    expect(d.targetAmount).toBe(parseEther('1000000'));
+  });
+
+  it('counts a position less than the 10k min action under its seed as seeded', () => {
+    // 9,999 USDS short: the PRIMARY rule decides, and with no borrow it holds.
+    const d = decide(newPtHolding('990001'));
+
+    expect(d.rule).toBe('R-HOLD');
+    expect(d.priority).toBe(false);
+    expect(d.targetAmount).toBe(parseEther('990001'));
+  });
+
+  it('clamps the deposit to the MAX_ALLOCATE step cap', () => {
+    // A 1.5M seed against the 1M step cap: two cycles.
+    const d = decide(newPt({ seedUsds: parseEther('1500000') }));
+
+    expect(d.rule).toBe('R-SEED');
+    expect(d.targetAmount).toBe(parseEther('1000000'));
+    expect(d.reasons.at(-1)).toMatch(/clamped to step cap MAX_ALLOCATE 1000000 USDS/);
+  });
+
+  it('holds the deposit within 24h of the last deallocate (direction cooldown)', () => {
+    const d = decide(newPt({ lastDeallocateAtSec: NOW - 23 * 3600 }));
+
+    expect(d.rule).toBe('R-COOLDOWN');
+    expect(d.priority).toBe(false);
+    expect(d.targetAmount).toBe(0n);
+  });
+
+  it('never seeds a RETIRED market', () => {
+    const d = decide(newPt({ mode: 'RETIRED' }));
+
+    expect(d.rule).toBe('R-RETIRED');
+    expect(d.targetAmount).toBe(0n);
+  });
+});
+
+describe('seed floor under steering (STEERED with a seed)', () => {
+  it('steers a market far above its seed exactly as without one', () => {
+    // The 200k heating drain of the cbBTC fixture, 4.1M -> 3.9M, over a 1M seed.
+    const d = decide(market({ seedUsds: parseEther('1000000') }));
+
+    expect(d.rule).toBe('R-HEAT');
+    expect(d.targetAmount).toBe(parseEther('3900000'));
+  });
+
+  it('stops a heating drain at the seed', () => {
+    // The rate asks for 3.9M; a 4.0M seed lets only 100k leave.
+    const d = decide(market({ seedUsds: parseEther('4000000') }));
+
+    expect(d.rule).toBe('R-HEAT');
+    expect(d.bandUtilBps).toBe(9300);
+    expect(d.targetAmount).toBe(parseEther('4000000'));
+    expect(d.reasons).toContain('drain stops at the seed 4000000 USDS');
+  });
+
+  it('executes a drain the seed leaves at exactly the 10k min action', () => {
+    const d = decide(market({ seedUsds: parseEther('4090000') }));
+
+    expect(d.rule).toBe('R-HEAT');
+    expect(d.targetAmount).toBe(parseEther('4090000'));
+  });
+
+  it('holds when the seed leaves a drain just under the 10k min action', () => {
+    const d = decide(market({ seedUsds: parseEther('4090001') }));
+
+    expect(d.rule).toBe('R-MINACTION');
+    expect(d.targetAmount).toBe(parseEther('4100000'));
+  });
+
+  it('holds a market sitting on its seed when the rate asks for a drain', () => {
+    const d = decide(market({ seedUsds: parseEther('4100000') }));
+
+    expect(d.rule).toBe('R-MINACTION');
+    expect(d.targetAmount).toBe(parseEther('4100000'));
+  });
+
+  it('holds a market a hair under its seed when the rate asks for a drain', () => {
+    // 5k short of the seed: too little for a seed deposit, and steering may not drain.
+    const d = decide(market({ seedUsds: parseEther('4105000') }));
+
+    expect(d.rule).toBe('R-MINACTION');
+    expect(d.priority).toBe(false);
+    expect(d.targetAmount).toBe(parseEther('4100000'));
+  });
+
+  it('still deposits by rate into a market a hair under its seed', () => {
+    // The cooling fixture: 3.74M borrow wants supply 4.4M, a 200k deposit to 4.3M.
+    const d = decide(market({
+      anchorApy: ANCHOR_COOL_85, totalBorrowAssets: parseEther('3740000'), seedUsds: parseEther('4105000'),
+    }));
+
+    expect(d.rule).toBe('R-COOL');
+    expect(d.priority).toBe(false);
+    expect(d.targetAmount).toBe(parseEther('4300000'));
   });
 });
