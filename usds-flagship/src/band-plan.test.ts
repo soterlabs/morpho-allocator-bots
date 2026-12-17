@@ -41,6 +41,7 @@ function observation(overrides: Partial<MarketObservation> = {}): MarketObservat
     anchorApy: 0.023,
     marketCap: parseEther('10000000'),
     effectiveCap: parseEther('10000000'),
+    seedUsds: 0n,
     ...overrides,
   };
 }
@@ -109,6 +110,8 @@ describe('toReconcileMarket', () => {
       delta: parseEther('-300000'),
       priority: false,
       primary: false,
+      floorExempt: false,
+      seed: false,
       bandUtilBps: 9300,
       minActionUsds: undefined,
       totalSupplyAssets: parseEther('4200000'),
@@ -133,6 +136,22 @@ describe('toReconcileMarket', () => {
     expect(wish.priority).toBe(true);
     expect(wish.delta).toBe(parseEther('900000'));
     expect(wish.bandUtilBps).toBeUndefined();
+  });
+
+  it('flags a seed deposit as a seed, with the priority flag and the global min action', () => {
+    // An empty market topped up to its 1M seed.
+    const seedDeposit = decision({ targetAmount: parseEther('1000000'), bandUtilBps: undefined, priority: true, rule: 'R-SEED' });
+    const wish = toReconcileMarket(marketConfig(), observation({ vaultAssets: 0n }), seedDeposit, cfg);
+    expect(wish.seed).toBe(true);
+    expect(wish.priority).toBe(true);
+    expect(wish.delta).toBe(parseEther('1000000'));
+    expect(wish.minActionUsds).toBeUndefined();
+  });
+
+  it('does not flag a PRIMARY fill above the seed as a seed', () => {
+    const deposit = decision({ targetAmount: parseEther('5000000'), bandUtilBps: undefined, priority: true, rule: 'R-PRIORITY-DEPOSIT' });
+    const wish = toReconcileMarket(marketConfig(), observation(), deposit, cfg);
+    expect(wish.seed).toBe(false);
   });
 
   it('sets minPriorityWithdrawalUsds as the drop threshold of a priority withdrawal', () => {
@@ -166,6 +185,25 @@ describe('toReconcileMarket', () => {
     const deposit = decision({ targetAmount: parseEther('5000000'), bandUtilBps: undefined, priority: true, rule: 'R-PRIORITY-DEPOSIT' });
     const wish = toReconcileMarket(marketConfig(), observation(), deposit, cfg);
     expect(wish.minActionUsds).toBeUndefined();
+  });
+
+  it('exempts a WINDING_DOWN market from the sleeve floor', () => {
+    const windDown = decision({ targetAmount: parseEther('4000000'), bandUtilBps: 9400, rule: 'R-WIND-DOWN' });
+    const wish = toReconcileMarket(marketConfig({ mode: 'WINDING_DOWN' }), observation({ mode: 'WINDING_DOWN' }), windDown, cfg);
+    expect(wish.floorExempt).toBe(true);
+    expect(wish.priority).toBe(false);
+    expect(wish.delta).toBe(-parseEther('100000'));
+  });
+
+  it('does not exempt a STEERED or PRIMARY market from the sleeve floor', () => {
+    expect(toReconcileMarket(marketConfig({ mode: 'STEERED' }), observation(), decision(), cfg).floorExempt).toBe(false);
+    expect(toReconcileMarket(marketConfig({ mode: 'PRIMARY' }), observation(), decision(), cfg).floorExempt).toBe(false);
+  });
+
+  it('sets the 100 USDS dust floor as the drop threshold of a wind-down step', () => {
+    const windDown = decision({ targetAmount: parseEther('4099000'), bandUtilBps: 9400, rule: 'R-WIND-DOWN' });
+    const wish = toReconcileMarket(marketConfig({ mode: 'WINDING_DOWN' }), observation({ mode: 'WINDING_DOWN' }), windDown, cfg);
+    expect(wish.minActionUsds).toBe(parseEther('100'));
   });
 });
 

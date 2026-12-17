@@ -8,21 +8,29 @@ Transactions are executed through a **Safe 1/3 multisig**. The bot is one of the
 
 The bot allocates vault funds according to this strategy:
 - **80% idle** - Kept in the vault for immediate withdrawal liquidity
-- **20% allocated** - Distributed across 5 Morpho Blue markets. Each market has its
+- **20% allocated** - Distributed across 6 Morpho Blue markets. Each market has its
   own target, configurable via `TARGET_<MARKET>_BPS` env vars (basis points). The current
-  scheme retires stUSDS and WETH to 0% and targets ~6.66% each on the other three
-  (667 / 667 / 666 = 2000):
+  scheme (`.env.example`) retires stUSDS, WETH and the matured PT-sUSDS to 0% and targets
+  ~6.66% each on the other three (667 / 667 / 666 = 2000):
   - stUSDS/USDS (`TARGET_STUSDS_BPS`, currently 0% — retired)
   - cbBTC/USDS (`TARGET_CBBTC_BPS`, currently 6.67%)
   - wstETH/USDS (`TARGET_WSTETH_BPS`, currently 6.67%)
-  - PT-sUSDS/USDS (`TARGET_PTSUSDS_BPS`, currently 6.66%, **91.5% LLTV**)
+  - PT-sUSDS/USDS (`TARGET_PTSUSDS_BPS`, currently 0% — PT-sUSDS-26NOV2026, matured;
+    code default 666, **91.5% LLTV**)
   - WETH/USDS (`TARGET_WETH_BPS`, currently 0% — retired)
+  - PT-sUSDS-27MAY2027/USDS (`TARGET_PTSUSDS27MAY2027_BPS`, currently 6.66%; code default 0,
+    **91.5% LLTV**) — the successor of PT-sUSDS/USDS
+
+  The two PT code defaults are the pre-roll-over values, so shipping the code moves no
+  funds; set both targets explicitly.
 
   **PT-sUSDS/USDS absolute cap.** PT-sUSDS has a 5M USDS absolute cap
   (`PT_SUSDS_ABSOLUTE_CAP_USDS`, default 5,000,000) enforced off-chain by the bot — *not* a
   market/vault param. When 6.66% of totalAssets exceeds 5M (i.e. TVL above ~75M), PT-sUSDS is
   held at 5M and the overflow is split **equally between cbBTC/USDS and wstETH/USDS** so the
   vault still reaches its 20% allocated target. (At current TVL ~38M the cap doesn't bind.)
+  The cap covers the PT-sUSDS/USDS row only; in `bps` mode PT-sUSDS-27MAY2027 is bounded by
+  its on-chain caps.
 
   **WETH/USDS drain via utilization cap.** WETH is retired to 0%, but withdrawals are capped
   so post-withdraw market utilization stays ≤ `WETH_MAX_UTILIZATION_BPS` (default 9300 = 93%);
@@ -79,7 +87,7 @@ in env and reads the on-chain relative and absolute caps only to clamp
 allocations at execution. Every STEERED or PRIMARY market must set an amount cap
 (`CAP_<MARKET>_USDS`, falling back to `PT_SUSDS_ABSOLUTE_CAP_USDS` for
 PT-sUSDS) and/or a share cap (`CAP_<MARKET>_BPS`) — the bot refuses to start
-with neither; RETIRED markets need none. The cap is the smaller of those set,
+with neither; RETIRED and WINDING_DOWN markets need none. The cap is the smaller of those set,
 on the cycle's pinned snapshot; deposits stop 1 bps under the smaller of it
 and the on-chain relative cap (the vault checks an allocate against the
 position with accrued interest, so a fill to the exact cap would revert). The on-chain
@@ -92,7 +100,7 @@ cooldown, no monopolist gate — only the pool's withdrawable liquidity
 replaces the market's steering wish (one wish per market per cycle). RETIRED
 markets are never drained, even above their cap.
 
-**PRIMARY market** (at most one; PT-sUSDS today). No rate input: its wish is
+**PRIMARY market** (at most one; PT-sUSDS-27MAY2027 today). No rate input: its wish is
 "fill to the cap" as a **priority deposit** ($10k min action, grow cooldown
 and `MAX_ALLOCATE_USDS` still apply) — but never past the point where its own
 utilization would drop under `PRIMARY_MIN_UTIL_PERCENT` (80%): the fill target
@@ -101,10 +109,32 @@ of absorbing every dollar the steered markets free. The floor is a deposit-time
 guard only — a position above it holds; it withdraws only through the
 priority-withdrawal rule.
 
+**Seed** (`SEED_<MARKET>_USDS`, optional, STEERED and PRIMARY). Both rules
+above size a deposit off the market's borrow, so a market nobody borrows from
+yet never gets its first dollar. A seed is the position the bot keeps there
+whatever the borrow: under it by $10k or more, the gap is a **seed deposit**
+(min action, grow cooldown and `MAX_ALLOCATE_USDS` apply; it stops at the
+cap); at or above it the mode's own rule decides, and a steering drain stops
+at the seed. Only a cap breach takes a position under its seed. RETIRED and
+WINDING_DOWN markets ignore a seed (startup warns). PT-sUSDS-27MAY2027 opens
+with a 1M seed.
+
+**WINDING_DOWN market** (a market the vault is leaving — the matured
+PT-sUSDS/USDS today). Withdrawals only: each cycle the bot takes out as much
+as leaves the market's utilization at `WIND_DOWN_UTIL_BPS` (the gear, default
+9400 = 94%; valid 9000..9700 in steps of 50). Held above 90% the borrowers'
+rate keeps climbing, each repayment frees the next slice, and with no borrow
+left the whole position leaves. Caps, the rate target, the deadband, the
+cooldown and the monopolist gate do not apply; the smallest step is the
+100 USDS dust floor; `MAX_DEALLOCATE_USDS` still bounds a cycle. The 15%
+sleeve floor never cuts a wind-down withdrawal.
+
 The per-market wishes are then reconciled against the vault-level sleeve
 limits (`reconcile.ts`): the sleeve ends every batch inside [15%, 20%] of
-totalAssets. Deposits over the cap: the priority deposit is carved off the
-budget first, the remainder is waterfilled to a common spot rate.
+totalAssets (a wind-down withdrawal is the one exception to the floor).
+Deposits over the cap: the priority deposits are carved off the budget
+first (the PRIMARY market's seed, the other seeds from the largest down, then
+the PRIMARY fill), the remainder is waterfilled to a common spot rate.
 Withdrawals under the floor: priority withdrawals are served first (the
 PRIMARY market's first, then the largest first), then steering withdrawals
 from the highest target utilization down (the marginal tier lands on one
@@ -113,13 +143,18 @@ steering leg or a priority deposit, $50k for a priority withdrawal (a
 zero-cap withdrawal smaller than that passes only as a whole).
 
 Market modes per env: `MODE_*` = `STEERED` (cbBTC, wstETH) | `PRIMARY`
-(PT-sUSDS — filled first, to its cap or its utilization floor) | `RETIRED`
+(PT-sUSDS-27MAY2027 — opened by its seed, then filled first, to its cap or its
+utilization floor) |
+`WINDING_DOWN` (PT-sUSDS — withdrawals only, down to the gear) | `RETIRED`
 (stUSDS, WETH — never touched; keep `ORACLE_WETH` set so any residual WETH
-position stays visible to the completeness check).
+position stays visible to the completeness check). The PT-sUSDS-27MAY2027 row
+defaults to `RETIRED` until `MODE_PTSUSDS27MAY2027` is set.
 Cadence `0 * * * *` (hourly);
 `BOT_PAUSED=true` is the kill switch; `bps` mode remains the
 **decision-identical** rollback — allocation decisions are unchanged from the
-legacy behavior, while both modes share the hardened fail-loud execution path
+legacy behavior (it refuses to start while a market is `PRIMARY` or
+`WINDING_DOWN`, so a rollback also sets those to `STEERED` or `RETIRED`),
+while both modes share the hardened fail-loud execution path
 (required `RPC_URL`, non-zero exit on revert/timeout, pending-nonce guard,
 hourly cadence). Full parameter/env tables, decision-trace format, and
 rule-ID glossary: [`../docs/band-steering.md`](../docs/band-steering.md).
@@ -330,7 +365,7 @@ overshooting in one shot.
 
 ## Dead deposits
 
-All five markets are secured against ERC-4626 inflation attacks by a supply held on behalf of
+All six markets are secured against ERC-4626 inflation attacks by a supply held on behalf of
 `0x000000000000000000000000000000000000dEaD`
 ([Morpho docs](https://docs.morpho.org/curate/tutorials-market-v1/dead-deposit/)):
 
@@ -341,6 +376,7 @@ All five markets are secured against ERC-4626 inflation attacks by a supply held
 | wstETH/USDS | 1e24 | 1 USDS, seeded at deployment |
 | WETH/USDS | 1e24 | 1 USDS, seeded at deployment |
 | PT-sUSDS/USDS | 1e9 | seeded 2026-07-28, [tx](https://etherscan.io/tx/0x18ded5af565264456a70fcde243f77d37bb6ccc5d8e1241723c7d04c2797d0a7) |
+| PT-sUSDS-27MAY2027/USDS | 1e9 | 1000 wei USDS, read on-chain 2026-12-15 |
 
 The four original markets used the older "1 whole USDS" convention (1 USDS mints ≈1e24 shares).
 The documented threshold is a fixed **1e9 shares** — Morpho markets use a constant

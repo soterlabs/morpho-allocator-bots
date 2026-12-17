@@ -64,15 +64,21 @@ full strategy and setup.
 | stUSDS/USDS | [`0x99CD4Ec3f88A45940936F469E4bB72A2A701EEB9`](https://etherscan.io/address/0x99CD4Ec3f88A45940936F469E4bB72A2A701EEB9) | [`0x0A976226d113B67Bd42D672Ac9f83f92B44b454C`](https://etherscan.io/address/0x0A976226d113B67Bd42D672Ac9f83f92B44b454C) | 86% | 0% (retired) | 1e24 shares (1 USDS) |
 | cbBTC/USDS | [`0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf`](https://etherscan.io/address/0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf) | [`0xA5AEb90F9f122989fE69Ae6224Ed923A0caF33B4`](https://etherscan.io/address/0xA5AEb90F9f122989fE69Ae6224Ed923A0caF33B4) | 86% | 6.67% | 1e24 shares (1 USDS) |
 | wstETH/USDS | [`0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0`](https://etherscan.io/address/0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0) | [`0xc9A9440d1545047b2Ce3624DB425410cF2EAE292`](https://etherscan.io/address/0xc9A9440d1545047b2Ce3624DB425410cF2EAE292) | 86% | 6.67% | 1e24 shares (1 USDS) |
-| PT-sUSDS/USDS | [`0xdC169AbE56461A2E0c034Da431Ac2a3ebf596094`](https://etherscan.io/address/0xdC169AbE56461A2E0c034Da431Ac2a3ebf596094) | [`0xda5901EF31ecAFa6561B2e56B4997FAdd3dB4646`](https://etherscan.io/address/0xda5901EF31ecAFa6561B2e56B4997FAdd3dB4646) | 91.5% | 6.66% (5M cap) | 1e9 shares ([tx](https://etherscan.io/tx/0x18ded5af565264456a70fcde243f77d37bb6ccc5d8e1241723c7d04c2797d0a7)) |
+| PT-sUSDS/USDS | [`0xdC169AbE56461A2E0c034Da431Ac2a3ebf596094`](https://etherscan.io/address/0xdC169AbE56461A2E0c034Da431Ac2a3ebf596094) | [`0xda5901EF31ecAFa6561B2e56B4997FAdd3dB4646`](https://etherscan.io/address/0xda5901EF31ecAFa6561B2e56B4997FAdd3dB4646) | 91.5% | 0% (matured) | 1e9 shares ([tx](https://etherscan.io/tx/0x18ded5af565264456a70fcde243f77d37bb6ccc5d8e1241723c7d04c2797d0a7)) |
 | WETH/USDS | [`0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2`](https://etherscan.io/address/0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2) | [`0x76b2242ea5BE1FCBBF4206EA09601EA5aB22Af4d`](https://etherscan.io/address/0x76b2242ea5BE1FCBBF4206EA09601EA5aB22Af4d) | 86% | 0% (retired) | 1e24 shares (1 USDS) |
+| PT-sUSDS-27MAY2027/USDS | [`0x49080d5e26227B5c98e0662A7498A9Dd60c56b06`](https://etherscan.io/address/0x49080d5e26227B5c98e0662A7498A9Dd60c56b06) | [`0x9b41aF43AdBeBf0370b0C0c9b157d5bc80432E84`](https://etherscan.io/address/0x9b41aF43AdBeBf0370b0C0c9b157d5bc80432E84) | 91.5% | 6.66% | 1e9 shares (1000 wei USDS) |
 
-> **Current targets**: stUSDS and WETH retired to 0%; cbBTC / wstETH / PT-sUSDS at ~6.66%
-> each (667 / 667 / 666 = 2000). **PT-sUSDS/USDS** (91.5% LLTV, market id
+> **Current targets** (`bps` mode, `.env.example`): stUSDS, WETH and the matured PT-sUSDS
+> retired to 0%; cbBTC / wstETH / PT-sUSDS-27MAY2027 at ~6.66% each (667 / 667 / 666 = 2000).
+> **PT-sUSDS/USDS** (91.5% LLTV, market id
 > `0x9a8dab…f24f`) has a **5M USDS absolute cap** enforced off-chain by the bot; overflow
 > above the cap is split equally between cbBTC and wstETH. **WETH/USDS** is drained only up to
 > 93% market utilization. Targets are set per-service via `TARGET_<MARKET>_BPS` env vars;
 > every market that is grown or drained must also have its `ORACLE_*` set.
+> **PT-sUSDS-27MAY2027/USDS** (market id `0x1cc8ed…b87f`) succeeds PT-sUSDS/USDS
+> (PT-sUSDS-26NOV2026, matured): in `bands` mode the old market runs as `WINDING_DOWN`
+> and the new one as `PRIMARY`, opened by a 1M USDS seed
+> (`SEED_PTSUSDS27MAY2027_USDS`) — see [`docs/band-steering.md`](docs/band-steering.md).
 
 > **Dead deposits**: every market above is secured against ERC-4626 inflation attacks by a
 > supply held on behalf of `0x000000000000000000000000000000000000dEaD`

@@ -27,18 +27,23 @@
  *   STEERED  — steered to the utilization where its borrow rate meets SSR + margin.
  *   PRIMARY  — no rate target: asks for deposits up to its cap, but never past the
  *              point where its own utilization would drop under
- *              PRIMARY_MIN_UTIL_PERCENT; served before any other deposit (at most
- *              one market; see band-controller.ts).
+ *              PRIMARY_MIN_UTIL_PERCENT; served before any other deposit but a
+ *              seed (at most one market; see band-controller.ts).
+ *   WINDING_DOWN — the market is being exited: the bot only ever withdraws from it,
+ *              each cycle as much as leaves its utilization at WIND_DOWN_UTIL_BPS, so
+ *              the remaining borrowers pay a climbing rate and every repayment frees
+ *              the next slice (see band-controller.ts).
  *   SOUNDING — reserved; configuring it refuses to start (see parseMarketMode).
  *   RETIRED  — the bot never touches the market.
  */
-export type MarketMode = 'STEERED' | 'PRIMARY' | 'SOUNDING' | 'RETIRED';
+export type MarketMode = 'STEERED' | 'PRIMARY' | 'WINDING_DOWN' | 'SOUNDING' | 'RETIRED';
 
 export interface BandConfig {
   rateMarginBps: number;       // target borrow rate = SSR + margin (per-market override in MarketConfig)
   utilMinBps: number;          // the target utilization is clamped into [utilMinBps, utilMaxBps]
   utilMaxBps: number;
   primaryMinUtilPercent: number; // a PRIMARY fill never pushes that market's utilization under this
+  windDownUtilBps: number;     // a WINDING_DOWN market is drained up to this utilization, never past it
   utilDeadbandBps: number;     // no action within +-deadband of the target utilization
   minBandActionUsds: bigint;   // smaller steering legs and priority deposits are dropped
   minPriorityWithdrawalUsds: bigint; // smaller priority withdrawals (cap breaches) wait
@@ -65,6 +70,18 @@ export const RETIRED_BAND_ENV_VARS: readonly string[] = [
   'SSR_T_MARGIN_STUSDS_BPS', 'SSR_T_MARGIN_CBBTC_BPS', 'SSR_T_MARGIN_WSTETH_BPS',
   'SSR_T_MARGIN_PTSUSDS_BPS', 'SSR_T_MARGIN_WETH_BPS',
 ];
+
+/**
+ * The wind-down gears: the utilizations a WINDING_DOWN market may be held at, 90.0%
+ * to 97.0% in half-percent steps. 90% is the IRM's rest point — at or under it the
+ * borrow rate stops climbing and nothing pushes borrowers out; every half percent
+ * above it raises both the rate and the speed at which it keeps rising. 97% still
+ * leaves 3% of the pool liquid.
+ */
+const WIND_DOWN_UTIL_MIN_BPS = 9000;
+const WIND_DOWN_UTIL_MAX_BPS = 9700;
+const WIND_DOWN_UTIL_STEP_BPS = 50;
+
 const RAY = 1e27;            // sUSDS.ssr() precision
 const SECONDS_PER_YEAR = 31_536_000; // 365 days — matches the ssr() compounding convention
 
@@ -149,6 +166,25 @@ function parsePercent(raw: string | undefined, defaultValue: number, label: stri
 }
 
 /**
+ * Parse the wind-down utilization: a bps value that must be one of the gears
+ * (WIND_DOWN_UTIL_MIN_BPS..WIND_DOWN_UTIL_MAX_BPS in WIND_DOWN_UTIL_STEP_BPS steps).
+ * Returns the default ONLY when unset; anything off the gear grid throws, so a typo
+ * (940, 94) can never be read as a utilization the operator did not choose.
+ */
+function parseWindDownUtilBps(raw: string | undefined, defaultBps: number, label: string): number {
+  const value = parseBps(raw, defaultBps, label);
+  const onGrid = value >= WIND_DOWN_UTIL_MIN_BPS && value <= WIND_DOWN_UTIL_MAX_BPS
+    && value % WIND_DOWN_UTIL_STEP_BPS === 0;
+  if (!onGrid) {
+    throw new Error(
+      `${label} must be a wind-down gear: ${WIND_DOWN_UTIL_MIN_BPS}..${WIND_DOWN_UTIL_MAX_BPS} bps ` +
+      `in steps of ${WIND_DOWN_UTIL_STEP_BPS} (90.0% .. 97.0%), got "${raw}"`
+    );
+  }
+  return value;
+}
+
+/**
  * Parse and validate the full band-steering configuration from an env record.
  *
  * Env vars and defaults:
@@ -161,6 +197,8 @@ function parsePercent(raw: string | undefined, defaultValue: number, label: stri
  *   PRIMARY_MIN_UTIL_PERCENT    — a PRIMARY fill stops where that market's utilization
  *                                 would drop under this (80), so it tracks its own
  *                                 borrow demand instead of absorbing every freed dollar
+ *   WIND_DOWN_UTIL_BPS          — a WINDING_DOWN market is drained up to this utilization
+ *                                 (9400); one of the gears 9000..9700 in steps of 50
  *   UTIL_DEADBAND_BPS           — no action within +-deadband of the target utilization (50)
  *   MIN_BAND_ACTION_USDS        — smaller steering legs / priority deposits are dropped, whole USDS (10000)
  *   MIN_PRIORITY_WITHDRAWAL_USDS — smaller priority withdrawals (cap breaches) wait, whole USDS (50000)
@@ -184,6 +222,7 @@ export function parseBandConfig(env: Record<string, string | undefined>): BandCo
     utilMinBps: parseBps(env.UTIL_MIN_BPS, 8000, 'UTIL_MIN_BPS'),
     utilMaxBps: parseBps(env.UTIL_MAX_BPS, 9500, 'UTIL_MAX_BPS'),
     primaryMinUtilPercent: parsePercent(env.PRIMARY_MIN_UTIL_PERCENT, 80, 'PRIMARY_MIN_UTIL_PERCENT'),
+    windDownUtilBps: parseWindDownUtilBps(env.WIND_DOWN_UTIL_BPS, 9400, 'WIND_DOWN_UTIL_BPS'),
     utilDeadbandBps: parseBps(env.UTIL_DEADBAND_BPS, 50, 'UTIL_DEADBAND_BPS'),
     minBandActionUsds: parseWholeUsds(env.MIN_BAND_ACTION_USDS, 10_000n, 'MIN_BAND_ACTION_USDS'),
     minPriorityWithdrawalUsds: parseWholeUsds(env.MIN_PRIORITY_WITHDRAWAL_USDS, 50_000n, 'MIN_PRIORITY_WITHDRAWAL_USDS'),

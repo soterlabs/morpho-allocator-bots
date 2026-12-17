@@ -457,26 +457,6 @@ export function planAllocations(items: AllocatePlanItem[], minAmount: bigint): A
 }
 
 /**
- * Constrain a set of planned allocations to a shared budget — the room left under the
- * vault's AGGREGATE adapter cap (e.g. 20%) after this cycle's deallocations.
- *
- * The per-market effective caps only bound each market individually; nothing stops their
- * SUM from pushing the adapter over its aggregate cap, which reverts the whole atomic
- * batch (RelativeCapExceeded). This is especially likely mid-migration: when retiring
- * markets can only be partially drained (liquidity-limited) but the growing markets
- * allocate at full size, the adapter balloons past its cap.
- *
- * If the total fits the budget, allocations pass through unchanged. Otherwise each is
- * scaled down proportionally to its share of the total, and any result below minAmount is
- * dropped as dust. A non-positive budget (adapter already at/over cap) yields no
- * allocations — the bot just deallocates this cycle and grows next cycle as room frees up.
- *
- * With a priorityIndex (bands mode's PRIMARY market) that market is funded first, up to
- * the whole budget, and only the others are scaled into what is left: reconciliation
- * serves PRIMARY before the band wishes, and a pro-rata cut here would undo that while
- * STEERED markets still receive funds.
- */
-/**
  * Room available for new allocations this cycle under the vault's AGGREGATE adapter cap.
  *
  * Allocations are funded from the vault's idle balance, independent of this cycle's
@@ -495,27 +475,54 @@ export function computeAllocationBudget(adapterCap: bigint, adapterAssets: bigin
   return adapterCap > adapterAfterDealloc ? adapterCap - adapterAfterDealloc : 0n;
 }
 
+/**
+ * Constrain a set of planned allocations to a shared budget — the room left under the
+ * vault's AGGREGATE adapter cap (e.g. 20%) after this cycle's deallocations.
+ *
+ * The per-market effective caps only bound each market individually; nothing stops their
+ * SUM from pushing the adapter over its aggregate cap, which reverts the whole atomic
+ * batch (RelativeCapExceeded). This is especially likely mid-migration: when retiring
+ * markets can only be partially drained (liquidity-limited) but the growing markets
+ * allocate at full size, the adapter balloons past its cap.
+ *
+ * If the total fits the budget, allocations pass through unchanged. Otherwise each is
+ * scaled down proportionally to its share of the total, and any result below minAmount is
+ * dropped as dust. A non-positive budget (adapter already at/over cap) yields no
+ * allocations — the bot just deallocates this cycle and grows next cycle as room frees up.
+ *
+ * The markets in priorityOrder (bands mode's priority deposits: seeds, then the PRIMARY
+ * fill) are funded first, in that order, each up to what is left of the budget, and
+ * only the others are scaled into the remainder: reconciliation serves them before the
+ * band wishes in the same order, and a pro-rata cut here would undo that while STEERED
+ * markets still receive funds.
+ */
 export function capAllocationsToBudget(
   allocations: { marketIndex: number; amount: bigint }[],
   budget: bigint,
   minAmount: bigint,
-  priorityIndex?: number,
+  priorityOrder: readonly number[] = [],
 ): { marketIndex: number; amount: bigint }[] {
   if (budget <= 0n) return [];
   const total = allocations.reduce((sum, a) => sum + a.amount, 0n);
   if (total <= budget) return allocations;
-  const priorityWish = allocations.find(a => a.marketIndex === priorityIndex)?.amount ?? 0n;
-  const priorityAmount = priorityWish < budget ? priorityWish : budget;
+  const priorityAmounts = new Map<number, bigint>();
+  let othersBudget = budget;
+  let othersTotal = total;
+  for (const marketIndex of priorityOrder) {
+    const wish = allocations.find(a => a.marketIndex === marketIndex)?.amount;
+    if (wish === undefined || priorityAmounts.has(marketIndex)) continue;
+    const amount = wish < othersBudget ? wish : othersBudget;
+    priorityAmounts.set(marketIndex, amount);
+    othersBudget -= amount;
+    othersTotal -= wish;
+  }
   // Without a priority market this is the plain pro-rata scale, the whole budget over the
   // whole total. Floor division keeps the sum at or under the budget either way.
-  const othersBudget = budget - priorityAmount;
-  const othersTotal = total - priorityWish;
   return allocations
     .map(a => ({
       marketIndex: a.marketIndex,
-      amount: a.marketIndex === priorityIndex
-        ? priorityAmount
-        : othersTotal === 0n ? 0n : (a.amount * othersBudget) / othersTotal,
+      amount: priorityAmounts.get(a.marketIndex)
+        ?? (othersTotal === 0n ? 0n : (a.amount * othersBudget) / othersTotal),
     }))
     .filter(a => a.amount >= minAmount);
 }

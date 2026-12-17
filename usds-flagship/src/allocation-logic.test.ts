@@ -1249,7 +1249,7 @@ describe('capAllocationsToBudget', () => {
 
   it('funds PRIMARY in full and scales the others into the budget left over', () => {
     // 2M of budget: PRIMARY takes its 1.5M, the 500k left is split 900:600 between the others.
-    const out = capAllocationsToBudget(WISHES, eth('2000000'), MIN, PRIMARY);
+    const out = capAllocationsToBudget(WISHES, eth('2000000'), MIN, [PRIMARY]);
 
     expect(out).toEqual([
       { marketIndex: 0, amount: eth('300000') },
@@ -1259,23 +1259,51 @@ describe('capAllocationsToBudget', () => {
   });
 
   it('gives PRIMARY the whole budget and the others nothing when it wants more than the budget', () => {
-    const out = capAllocationsToBudget(WISHES, eth('1000000'), MIN, PRIMARY);
+    const out = capAllocationsToBudget(WISHES, eth('1000000'), MIN, [PRIMARY]);
 
     expect(out).toEqual([{ marketIndex: PRIMARY, amount: eth('1000000') }]);
   });
 
   it('passes allocations through unchanged when they fit the budget, whatever the priority', () => {
-    const out = capAllocationsToBudget(WISHES, eth('5000000'), MIN, PRIMARY);
+    const out = capAllocationsToBudget(WISHES, eth('5000000'), MIN, [PRIMARY]);
 
     expect(out).toEqual(WISHES);
   });
 
   it('drops a non-priority allocation the carve scales below the dust floor', () => {
     // PRIMARY takes 1.5M of a 1,500,200 budget; of the 200 left cbBTC gets 120, wstETH 80 (< 100 min).
-    const out = capAllocationsToBudget(WISHES, eth('1500200'), MIN, PRIMARY);
+    const out = capAllocationsToBudget(WISHES, eth('1500200'), MIN, [PRIMARY]);
 
     expect(out).toEqual([
       { marketIndex: 0, amount: eth('120') },
+      { marketIndex: PRIMARY, amount: eth('1500000') },
+    ]);
+  });
+
+  it('funds several priority markets in the order given, each from what the ones before left', () => {
+    // cbBTC's seed deposit outranks the PRIMARY fill: of 2M, cbBTC takes its 900k, PRIMARY
+    // the 1.1M left of its 1.5M, and wstETH's band wish gets nothing.
+    const out = capAllocationsToBudget(WISHES, eth('2000000'), MIN, [0, PRIMARY]);
+
+    expect(out).toEqual([
+      { marketIndex: 0, amount: eth('900000') },
+      { marketIndex: PRIMARY, amount: eth('1100000') },
+    ]);
+  });
+
+  it('leaves a later priority market nothing once an earlier one has taken the whole budget', () => {
+    const out = capAllocationsToBudget(WISHES, eth('1000000'), MIN, [PRIMARY, 0]);
+
+    expect(out).toEqual([{ marketIndex: PRIMARY, amount: eth('1000000') }]);
+  });
+
+  it('ignores a priority market that has no allocation this cycle', () => {
+    // Market 5 is in the priority order but asked for nothing: same split as PRIMARY alone.
+    const out = capAllocationsToBudget(WISHES, eth('2000000'), MIN, [5, PRIMARY]);
+
+    expect(out).toEqual([
+      { marketIndex: 0, amount: eth('300000') },
+      { marketIndex: 1, amount: eth('200000') },
       { marketIndex: PRIMARY, amount: eth('1500000') },
     ]);
   });
@@ -1292,8 +1320,8 @@ describe('capAllocationsToBudget', () => {
   });
 
   it('returns nothing on a non-positive budget even with a priority index', () => {
-    expect(capAllocationsToBudget(WISHES, 0n, MIN, PRIMARY)).toEqual([]);
-    expect(capAllocationsToBudget(WISHES, -5n, MIN, PRIMARY)).toEqual([]);
+    expect(capAllocationsToBudget(WISHES, 0n, MIN, [PRIMARY])).toEqual([]);
+    expect(capAllocationsToBudget(WISHES, -5n, MIN, [PRIMARY])).toEqual([]);
   });
 });
 

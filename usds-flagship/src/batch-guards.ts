@@ -22,11 +22,14 @@ export interface PlannedBatchCall {
  *
  *   1. shape — known market index, positive amount, at most one call per market;
  *   2. leg conformance — same direction as the leg, amount not above the leg,
- *      a deallocate not above the pinned position;
+ *      a deallocate not above the pinned position, never an allocate into a market
+ *      being wound down;
  *   3. step caps — no call above MAX_ALLOCATE_USDS / MAX_DEALLOCATE_USDS;
  *   4. sleeve band — the post-batch sleeve (on the pinned snapshot) must not cross
  *      out of [floor, cap], and when it already starts outside, the batch must move
- *      it toward the band, never further away.
+ *      it toward the band, never further away. Deallocations from a market being
+ *      wound down are exempt from the floor: the rest of the batch is held to the
+ *      floor on the sleeve those deallocations leave behind.
  *
  * An empty call list passes trivially — doing nothing is always safe.
  */
@@ -41,10 +44,15 @@ export function assertBandBatchSafe(args: {
   maxAllocateUsds: bigint;
   maxDeallocateUsds: bigint;
   marketNames: string[];
+  /**
+   * Markets in WINDING_DOWN mode, taken from the market table rather than from the
+   * plan — so a planning bug cannot grant itself the floor exemption.
+   */
+  windingDownByIndex: boolean[];
 }): void {
   const {
     calls, legDeltas, pinnedPerMarketAssets, pinnedTotalAssets,
-    sleeveFloorBps, sleeveCapBps, maxAllocateUsds, maxDeallocateUsds, marketNames,
+    sleeveFloorBps, sleeveCapBps, maxAllocateUsds, maxDeallocateUsds, marketNames, windingDownByIndex,
   } = args;
 
   const seen = new Set<number>();
@@ -63,6 +71,9 @@ export function assertBandBatchSafe(args: {
 
     const leg = legDeltas[call.marketIndex];
     if (call.action === 'allocate') {
+      if (windingDownByIndex[call.marketIndex]) {
+        throw new Error(`batch guard: ${name} is being wound down — an allocate into it is never valid`);
+      }
       if (leg <= 0n) {
         throw new Error(`batch guard: ${name} allocate has no matching deposit leg (leg delta ${leg})`);
       }
@@ -98,12 +109,18 @@ export function assertBandBatchSafe(args: {
   );
   const cap = (pinnedTotalAssets * BigInt(sleeveCapBps)) / 10000n;
   const floor = (pinnedTotalAssets * BigInt(sleeveFloorBps)) / 10000n;
+  const windDownDeallocated = calls
+    .filter(c => c.action === 'deallocate' && windingDownByIndex[c.marketIndex])
+    .reduce((sum, c) => sum + c.amount, 0n);
 
   // A sleeve already outside the band (drift) may stay outside as long as the batch
   // moves it toward the band; a sleeve inside must stay inside. This is where a
-  // dropped deposit whose offsetting withdrawal survived gets caught.
+  // dropped deposit whose offsetting withdrawal survived gets caught. The floor side
+  // is measured from the sleeve left after the wind-down deallocations, which may take
+  // it under the floor on their own; nothing else in the batch may.
   const upperBound = sleeveBefore > cap ? sleeveBefore : cap;
-  const lowerBound = sleeveBefore < floor ? sleeveBefore : floor;
+  const sleeveAfterWindDown = sleeveBefore - windDownDeallocated;
+  const lowerBound = sleeveAfterWindDown < floor ? sleeveAfterWindDown : floor;
   if (sleeveAfter > upperBound) {
     throw new Error(
       `batch guard: post-batch sleeve ${sleeveAfter} would exceed the ${sleeveCapBps} bps cap ` +

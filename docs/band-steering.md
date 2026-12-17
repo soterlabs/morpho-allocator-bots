@@ -55,16 +55,22 @@ The regime is a label for the trace; **the action is the sign of the
 delta**. A COOL market whose utilization sits under its target still gets a
 withdrawal, a HEAT market above its target still gets a deposit.
 
-Two things sit outside the rate target, both **priority** wishes that
+Three things sit outside the rate target, all **priority** wishes that
 reconciliation serves before the ordinary ones. At most one market is
-**PRIMARY** (PT-sUSDS today): it has no rate target and is asked to fill up
+**PRIMARY** (PT-sUSDS-27MAY2027 today): it has no rate target and is asked to fill up
 to its cap — but never under its own utilization floor — as a **priority
-deposit**, served before every other deposit. And every non-RETIRED market
+deposit**, served before every other deposit but a seed. Every STEERED or PRIMARY market
 carries an env **cap** (`CAP_<MARKET>_USDS` / `CAP_<MARKET>_BPS`); a position
 above it becomes a **priority withdrawal** back to the cap that bypasses
-every steering gate. Each market emits at most one wish per cycle, chosen in
-this order: priority withdrawal (cap breach) → priority deposit (PRIMARY
-fill) → rate steering.
+every steering gate. And a STEERED or PRIMARY market may carry a **seed**
+(`SEED_<MARKET>_USDS`): a minimum position the bot deposits up to whatever
+the borrow, and never steers below. Each market emits at most one wish per
+cycle, chosen in this order: priority withdrawal (cap breach) → seed deposit
+→ priority deposit (PRIMARY fill) → rate steering.
+
+A market being exited is **WINDING_DOWN**: the bot only withdraws from it, up
+to a fixed utilization (`WIND_DOWN_UTIL_BPS`, 94%), and none of the above
+applies to it — see [Wind-down](#wind-down-winding_down-market).
 
 ## Worked example (2026-10-05)
 
@@ -91,8 +97,8 @@ Shrinks as the markets grow.
 
 ## Gates
 
-Every deposit/withdrawal wish — a steering target or the PRIMARY fill — is
-sized by the same steps, whatever chose its target:
+Every deposit/withdrawal wish — a steering target, a seed deposit or the
+PRIMARY fill — is sized by the same steps, whatever chose its target:
 
 - **cap bound**: the target is never negative, and a grow stops at
   `effectiveCap` (above it the allocate would revert). The bound never turns
@@ -121,6 +127,10 @@ per STEERED market is:
    go neutral; grows still allowed)
 6. step caps (shared)
 
+A drain's target is raised to the market's [seed](#seed-minimum-position)
+before the deadband check, so a drain the seed leaves under $10k holds as
+`R-MINACTION`.
+
 A priority withdrawal skips all of this — see below.
 
 ## Market caps
@@ -131,8 +141,9 @@ relative and absolute caps are read only to clamp allocations at execution
 env mirror may lag it). Every STEERED or PRIMARY market **must**
 set at least one of an amount cap (`CAP_<MARKET>_USDS`, whole USDS) and a
 share cap (`CAP_<MARKET>_BPS`, bps of totalAssets) — the bot refuses to start
-otherwise, so a market's breach line is always a conscious choice. Only a
-RETIRED market may have neither. For PT-sUSDS the amount side additionally
+otherwise, so a market's breach line is always a conscious choice. Only
+RETIRED and WINDING_DOWN markets may have neither (neither ever deposits, and
+a wind-down ignores caps). For PT-sUSDS the amount side additionally
 falls back to `PT_SUSDS_ABSOLUTE_CAP_USDS` (its bps-mode cap) when only
 `CAP_PTSUSDS_BPS` is set. On the cycle's pinned snapshot:
 
@@ -165,12 +176,42 @@ cycle.
 
 RETIRED markets stay untouched even above their cap (`R-RETIRED`).
 
+## Seed (minimum position)
+
+A rate target and the PRIMARY utilization floor both size a deposit off the
+market's **borrow**, so a market nobody borrows from yet never gets its first
+dollar. A **seed** (`SEED_<MARKET>_USDS`, whole USDS; unset or `0` = no seed)
+is the position the bot keeps in a STEERED or PRIMARY market whatever the
+borrow:
+
+| position | what the bot does |
+|---|---|
+| under the seed by ≥ `MIN_BAND_ACTION_USDS` ($10k) | **seed deposit** of the gap (`R-SEED`) — a priority deposit with no rate, utilization or anchor input |
+| at or above the seed, or under it by less than $10k | the mode's own rule: rate steering or the PRIMARY fill |
+| steering asks for a drain below the seed | the drain stops at the seed |
+| above `marketCap` | priority withdrawal back to the cap, even when the cap is under the seed (a share cap falls with totalAssets) |
+
+The seed deposit is sized by the shared steps: it stops at `effectiveCap` (a
+cap under the seed wins), holds within 24 h of a deallocate (`R-COOLDOWN`)
+and is clamped to `MAX_ALLOCATE_USDS`, so a seed larger than the step cap
+fills over several cycles. A position left less than $10k short — by a
+partial fill, or by the 1 bps cap headroom — counts as seeded and goes back
+to its mode's rule; a STEERED market is never parked on a gap it cannot
+close.
+
+RETIRED and WINDING_DOWN markets ignore a seed, and a startup warning names
+each one still set — a market moves to `WINDING_DOWN` with one env change.
+Startup refuses a seed above the market's amount cap (`CAP_<MARKET>_USDS`,
+for PT-sUSDS else `PT_SUSDS_ABSOLUTE_CAP_USDS`) or under
+`MIN_BAND_ACTION_USDS`: neither could ever be reached. `bps` mode ignores
+seeds.
+
 ## Priority deposit (PRIMARY market)
 
-At most one market (PT-sUSDS today, `MODE_PTSUSDS=PRIMARY`). No rate input —
+At most one market (PT-sUSDS-27MAY2027 today, `MODE_PTSUSDS27MAY2027=PRIMARY`). No rate input —
 the anchor plays no role. Its wish is the whole gap up to its **fill
 target** as a **priority deposit** (`R-PRIORITY-DEPOSIT`), which
-reconciliation serves before any other deposit:
+reconciliation serves before any other deposit but a seed:
 
 `fillTarget = min(effectiveCap, position at PRIMARY_MIN_UTIL_PERCENT utilization)`
 
@@ -185,13 +226,49 @@ borrow grows.
 
 The floor is a **deposit-time guard only**: a position above it holds
 (`R-HOLD`), it is never a withdrawal trigger (PT's excess above the floor is
-not drained; room appears gradually). A market with no borrow at all gets no
-seed deposit — a brand-new PRIMARY market needs its first borrower before
-the fill starts. The shared sizing still applies: a gap below
+not drained; room appears gradually). A market with no borrow at all has a
+fill target of 0 — a brand-new PRIMARY market is opened by its
+[seed](#seed-minimum-position), and the fill takes over once someone borrows
+against it. The shared sizing still applies: a gap below
 `MIN_BAND_ACTION_USDS` ($10k) holds (`R-MINACTION`), a grow within 24 h of a
 deallocate holds (`R-COOLDOWN`), and the grow is clamped to
 `MAX_ALLOCATE_USDS`. At or above the fill target the market holds (`R-HOLD`);
 it withdraws only through the priority-withdrawal rule.
+
+## Wind-down (WINDING_DOWN market)
+
+For a market the vault is leaving (a matured PT market, `MODE_<MARKET>=WINDING_DOWN`).
+The bot never deposits into it. Each cycle it withdraws as much as leaves the
+market's utilization at the **gear** `WIND_DOWN_UTIL_BPS` (default 9400):
+
+`withdraw = min(position, supply − ceil(borrow / gear))`
+
+Held above 90%, the borrow rate is a multiple of the anchor and the anchor
+keeps climbing, so the borrowers who stay pay more every day. Each repayment
+frees the next slice; with no borrow left the whole position leaves
+(`R-WIND-DOWN`). At or above the gear the market holds and waits.
+
+| gear | borrow rate | anchor doubles in |
+|---|---|---|
+| 90% (`9000`) | 1.0 × anchor | never (no pressure) |
+| 92% (`9200`) | 1.6 × anchor | ~25 days |
+| **94% (`9400`, default)** | 2.2 × anchor | ~13 days |
+| 96% (`9600`) | 2.8 × anchor | ~8 days |
+| 97% (`9700`) | 3.1 × anchor | ~7 days |
+
+Valid gears are 9000..9700 in steps of 50 (90.0% .. 97.0%); anything else
+refuses to start. How the usual limits apply to a wind-down:
+
+| limit | wind-down |
+|---|---|
+| 15% sleeve floor | **does not apply** — the withdrawal is never cut; the other markets' withdrawals get only the floor room it leaves |
+| 20% sleeve cap | never deposits; its withdrawal frees deposit budget for the others |
+| `MIN_BAND_ACTION_USDS` ($10k) | replaced by the 100 USDS dust floor, so the position follows repayments and utilization stays on the gear; a residue under 100 USDS is left |
+| `MAX_DEALLOCATE_USDS` | applies — a larger withdrawal spreads over cycles |
+| `UTIL_MAX_BPS`, 5% liquidity reserve | replaced by the gear |
+| market caps, rate target, deadband, 24 h cooldown, monopolist share | ignored |
+
+Once the position is gone, set the market to `RETIRED`.
 
 ## Vault-level reconciliation (`reconcile.ts`)
 
@@ -201,12 +278,17 @@ of totalAssets; both limits are hard and are checked on the post-batch state.
 On each side the priority wishes are served first, off the top of the budget;
 the ordinary wishes share what is left:
 
-- **deposits exceed the 20% cap** → the PRIMARY deposit is carved off the
-  budget (cap headroom + same-batch withdrawals) first, up to the whole
-  budget and never ranked by its spot rate; the remainder is waterfilled:
-  the highest-earning markets fill first, down to a common spot supply APY —
-  no dollar of the remaining budget could be moved to a better market.
-  Cooling deposits are ordinary grows in this waterfill.
+- **deposits exceed the 20% cap** → the priority deposits are carved off the
+  budget (cap headroom + same-batch withdrawals) first, minimum positions
+  ahead of growth: the PRIMARY market's seed, the other markets' seeds from
+  the largest down, then the PRIMARY fill — each up to what is left, and
+  never ranked by its spot rate; the remainder is waterfilled: the
+  highest-earning markets fill first, down to a common spot supply APY — no
+  dollar of the remaining budget could be moved to a better market. Cooling
+  deposits are ordinary grows in this waterfill. Nothing is withdrawn to
+  make room for a seed: it takes room that is free, or that another market's
+  own wish frees. The executor's adapter-cap cut on fresh reads funds the
+  priority deposits in the same order.
 - **withdrawals break the 15% floor** → priority withdrawals (cap breaches)
   are served first — the PRIMARY market's ahead of the others, then the
   largest first — each up to what is left of the budget (floor headroom +
@@ -217,13 +299,22 @@ the ordinary wishes share what is left:
   common utilization `u* = pooledBorrow / (pooledSupply − budget)`, so every
   market in it heats at the same tempo; lower tiers wait for the next cycle.
 
+A **wind-down withdrawal stands outside the floor**: it is never cut, and the
+floor budget of the other withdrawals is counted on the sleeve it leaves
+behind. A market being exited can therefore take the sleeve under 15%;
+nothing else can, and nothing else may deepen it. That puts a wind-down step
+ahead of every other withdrawal, cap breaches included: while a wind-down
+holds the sleeve at or under the floor, a priority withdrawal waits for
+same-batch deposits or for the wind-down to finish.
+
 Legs below their drop threshold are then removed: `MIN_BAND_ACTION_USDS`
 ($10k) for a steering leg or a priority deposit,
 `MIN_PRIORITY_WITHDRAWAL_USDS` ($50k) for a priority withdrawal — except that
 a zero-cap withdrawal smaller than $50k passes as a whole (the controller
 already sized it above the 100 USDS dust floor, and it bypasses the
 executor's dust floor so the market ends holding nothing) while a floor cut
-leaving only part of it is dropped. An empty batch does not fly.
+leaving only part of it is dropped. A wind-down step only has to clear the
+100 USDS dust floor. An empty batch does not fly.
 
 A floor cut lands the plan 100 USDS **above** the floor
 (`FLOOR_LANDING_MARGIN_USDS`): the executor may send an allocate slightly
@@ -238,9 +329,10 @@ to the target the controller already headroomed.
 
 | mode | behavior |
 |---|---|
-| `STEERED` | the rate target above; priority withdrawal above its cap |
-| `PRIMARY` | no rate target: asks to fill up to `min(cap, borrow / PRIMARY_MIN_UTIL_PERCENT)` as a priority deposit, served before every other deposit; priority withdrawal above its cap. At most one market (startup throw otherwise); `bps` mode rejects it |
-| `RETIRED` | the bot never touches the market — not even above its cap; caps optional |
+| `STEERED` | the rate target above; priority withdrawal above its cap; seed optional |
+| `PRIMARY` | no rate target: asks to fill up to `min(cap, borrow / PRIMARY_MIN_UTIL_PERCENT)` as a priority deposit, served before every other deposit but a seed; priority withdrawal above its cap; seed optional. At most one market (startup throw otherwise); `bps` mode rejects it |
+| `WINDING_DOWN` | the market is being exited: withdrawals only, each cycle down to `WIND_DOWN_UTIL_BPS` utilization, never cut by the sleeve floor; caps optional and ignored, a seed ignored; `bps` mode rejects it |
+| `RETIRED` | the bot never touches the market — not even above its cap; caps optional, a seed ignored |
 | `SOUNDING` | recognized name; configuring it refuses to start |
 
 | market (index) | mode env | code default (env unset) | `.env.example` |
@@ -248,8 +340,14 @@ to the target the controller already headroomed.
 | stUSDS/USDS (0) | `MODE_STUSDS` | `RETIRED` | `RETIRED` |
 | cbBTC/USDS (1) | `MODE_CBBTC` | `STEERED` | `STEERED` |
 | wstETH/USDS (2) | `MODE_WSTETH` | `STEERED` | `STEERED` |
-| PT-sUSDS/USDS (3) | `MODE_PTSUSDS` | `STEERED` | `PRIMARY` |
+| PT-sUSDS/USDS (3) — PT-sUSDS-26NOV2026, matured | `MODE_PTSUSDS` | `STEERED` | `WINDING_DOWN` |
 | WETH/USDS (4) | `MODE_WETH` | `RETIRED` | `RETIRED` |
+| PT-sUSDS-27MAY2027/USDS (5) | `MODE_PTSUSDS27MAY2027` | `RETIRED` | `PRIMARY` |
+
+A PT roll-over is two env changes: the matured market goes to `WINDING_DOWN`,
+its successor to `PRIMARY` (with its caps, and a seed to open it before
+anyone borrows). The one-PRIMARY rule holds, since the old market is no
+longer PRIMARY.
 
 ## Environment variables (bands mode)
 
@@ -262,13 +360,15 @@ change** to pick up rate-target steering.
 | `BOT_PAUSED` | `false` | `true` → log `paused`, exit 0 |
 | `MAX_ALLOCATE_USDS` | **REQUIRED** (≥ `MIN_BAND_ACTION_USDS`) | per-market per-cycle grow step cap, whole USDS |
 | `MAX_DEALLOCATE_USDS` | **REQUIRED** (≥ `MIN_BAND_ACTION_USDS` and ≥ `MIN_PRIORITY_WITHDRAWAL_USDS`) | per-market per-cycle drain step cap (in `bps` mode stays optional, `0` = no cap) |
-| `CAP_<MARKET>_USDS` | **REQUIRED** (this or `_BPS`) for every STEERED/PRIMARY market (PT-sUSDS: falls back to `PT_SUSDS_ABSOLUTE_CAP_USDS` once `_BPS` is set) | cap amount, whole USDS (`CBBTC`/`WSTETH`/`WETH`/`PTSUSDS`/`STUSDS`); `0` = hold nothing, drain everything |
-| `CAP_<MARKET>_BPS` | **REQUIRED** (this or `_USDS`) for every STEERED/PRIMARY market | cap as bps of totalAssets; `marketCap` = the smaller of the caps set; startup throws for a STEERED/PRIMARY market with neither; RETIRED markets need none |
+| `CAP_<MARKET>_USDS` | **REQUIRED** (this or `_BPS`) for every STEERED/PRIMARY market (PT-sUSDS: falls back to `PT_SUSDS_ABSOLUTE_CAP_USDS` once `_BPS` is set) | cap amount, whole USDS (`CBBTC`/`WSTETH`/`WETH`/`PTSUSDS`/`PTSUSDS27MAY2027`/`STUSDS`); `0` = hold nothing, drain everything |
+| `CAP_<MARKET>_BPS` | **REQUIRED** (this or `_USDS`) for every STEERED/PRIMARY market | cap as bps of totalAssets; `marketCap` = the smaller of the caps set; startup throws for a STEERED/PRIMARY market with neither; RETIRED and WINDING_DOWN markets need none |
+| `SEED_<MARKET>_USDS` | unset (no seed) | minimum position kept in a STEERED/PRIMARY market, whole USDS (`CBBTC`/`WSTETH`/`WETH`/`PTSUSDS`/`PTSUSDS27MAY2027`/`STUSDS`); `0` = no seed; validated ≤ the amount cap and ≥ `MIN_BAND_ACTION_USDS`; ignored with a startup warning in RETIRED/WINDING_DOWN; `.env.example` sets `SEED_PTSUSDS27MAY2027_USDS=1000000` |
 | `MIN_PRIORITY_WITHDRAWAL_USDS` | `50000` | smallest priority withdrawal, whole USDS; a smaller breach waits (a zero cap drains from the 100 USDS dust floor instead) |
 | `RATE_MARGIN_BPS` | `60` | target borrow rate = SSR + margin for STEERED markets |
-| `RATE_MARGIN_<MARKET>_BPS` | unset | per-market override of the margin (`CBBTC`/`WSTETH`/`WETH`/`PTSUSDS`/`STUSDS`); unset = global |
+| `RATE_MARGIN_<MARKET>_BPS` | unset | per-market override of the margin (`CBBTC`/`WSTETH`/`WETH`/`PTSUSDS`/`PTSUSDS27MAY2027`/`STUSDS`); unset = global |
 | `UTIL_MIN_BPS` / `UTIL_MAX_BPS` | `8000` / `9500` | how far the bot itself pushes a market: a heating drain stops at max, a cooling deposit at min; a market already past a bound holds (`R-CLAMP`); validated `0 < min < max` |
 | `PRIMARY_MIN_UTIL_PERCENT` | `80` | a PRIMARY fill never pushes that market's utilization under this percent (fill target `min(cap, borrow × 100 / this)`); validated in [1, 100] |
+| `WIND_DOWN_UTIL_BPS` | `9400` | the gear: a WINDING_DOWN market is withdrawn from down to this utilization; validated 9000..9700 in steps of 50 |
 | `SSR_T_MARGIN_BPS`, `SSR_T_TOLERANCE_BPS`, `SSR_T_MARGIN_<MARKET>_BPS` | — | **retired** — ignored whatever they hold; a startup warning names each one still set |
 | `UTIL_DEADBAND_BPS` | `50` | |
 | `MIN_BAND_ACTION_USDS` | `10000` | whole USDS; smallest steering leg or priority deposit |
@@ -277,11 +377,12 @@ change** to pick up rate-target steering.
 | `MONOPOLIST_SHARE_BPS` | `8000` | |
 | `SSR_MIN_APY_BPS` | `100` | SSR outside [min, max] → abort the cycle, never default |
 | `SSR_MAX_APY_BPS` | `1500` | |
-| `MODE_STUSDS` | `RETIRED` | `STEERED` \| `PRIMARY` \| `RETIRED`, enum-validated (`SOUNDING` refuses to start); at most one `PRIMARY` |
+| `MODE_STUSDS` | `RETIRED` | `STEERED` \| `PRIMARY` \| `WINDING_DOWN` \| `RETIRED`, enum-validated (`SOUNDING` refuses to start); at most one `PRIMARY` |
 | `MODE_CBBTC` | `STEERED` | |
 | `MODE_WSTETH` | `STEERED` | |
 | `MODE_WETH` | `RETIRED` | |
-| `MODE_PTSUSDS` | `STEERED` | `.env.example` sets `PRIMARY` |
+| `MODE_PTSUSDS` | `STEERED` | `.env.example` sets `WINDING_DOWN` |
+| `MODE_PTSUSDS27MAY2027` | `RETIRED` | `.env.example` sets `PRIMARY` |
 | `DRY_RUN` | `false` | `true` = compute + trace, execute nothing (shadow mode) |
 
 Existing allocator envs (`RPC_URL`, `PRIVATE_KEY`, `SAFE_ADDRESS`,
@@ -295,8 +396,11 @@ only serves as the amount-cap fallback for PT-sUSDS (`computeMarketCap`);
 The reconciled legs are the only authority on what a cycle may move; before a
 batch is signed the executor re-verifies, on the pinned snapshot: every call
 maps to a leg (same direction, amount not above the leg, the position, or the
-step cap; one call per market), the post-batch sleeve does not cross out of
-[15%, 20%] — or, when drift already put it outside, moves toward the band —
+step cap; one call per market; never an allocate into a WINDING_DOWN market),
+the post-batch sleeve does not cross out of [15%, 20%] — or, when drift
+already put it outside, moves toward the band; deallocations from a
+WINDING_DOWN market are exempt from the floor, and the rest of the batch is
+held to it on the sleeve they leave behind —
 the adapter's total assets match the sum of the configured positions (an
 invisible position aborts), each anchor read is within (0, 1000%] APY (a zero
 read is a failed read: the IRM floors the anchor at 0.1% APR on-chain), and
@@ -325,17 +429,25 @@ nothing. The cadence is hourly (`0 * * * *` in `railway.toml`).
 | `R-HOLD` | a PRIMARY market at/above its fill target (cap or utilization floor) |
 | `R-DEADBAND` | util within 50 bps of `u*` → hold (regime `REST` in the trace) |
 | `R-MINACTION` | \|delta\| < $10k → hold (STEERED and PRIMARY) |
-| `R-COOLDOWN` | direction change within 24 h cooldown → hold (STEERED; PRIMARY grow after a deallocate) |
+| `R-COOLDOWN` | direction change within 24 h cooldown → hold (STEERED; a PRIMARY fill or a seed deposit after a deallocate) |
 | `R-SHARE` | vault share < 80% → drain suppressed (neutral; grows allowed) |
+| `R-SEED` | STEERED or PRIMARY under its seed by ≥ $10k: priority deposit of the gap, up to `effectiveCap`, bounded by `MAX_ALLOCATE_USDS` |
 | `R-PRIORITY-DEPOSIT` | mode PRIMARY: priority deposit up to `min(effectiveCap, utilization floor)` |
 | `R-PRIORITY-WITHDRAWAL` | position above marketCap by ≥ $50k (≥ the 100 USDS dust floor at cap 0): priority withdrawal to the cap, bounded by withdrawable liquidity and `MAX_DEALLOCATE_USDS`; hold (same rule, no priority flag) when the withdrawable slice is under the threshold |
+| `R-WIND-DOWN` | mode WINDING_DOWN: withdrawal down to `WIND_DOWN_UTIL_BPS` utilization, bounded by `MAX_DEALLOCATE_USDS`; hold (same rule) when less than the 100 USDS dust floor can leave |
 | `R-RETIRED` | mode RETIRED: never touched, even above its cap |
 
 ## Rollout
 
 - `ALLOCATION_MODE=bps` is the **decision-identical fallback** — static bps
-  allocation decisions, including the startup bps-sum validation. Instant
-  rollback is a single env flip.
+  allocation decisions, including the startup bps-sum validation. A rollback
+  is that flip plus a mode change for every `PRIMARY` / `WINDING_DOWN`
+  market (`bps` mode refuses to start with either — set `STEERED` or
+  `RETIRED`). The `TARGET_<MARKET>_BPS` values then decide everything:
+  `.env.example` keeps them on the live PT market (PT-sUSDS-27MAY2027 `666`,
+  the matured PT-sUSDS `0`), so a rollback drains the old market and funds
+  the new one. The code defaults are still the pre-roll-over `666` / `0`, so
+  set both explicitly.
 - **Shadow first**: a second Railway service runs `ALLOCATION_MODE=bands`
   with `DRY_RUN=true` against the live vault; the production service stays
   in `bps` mode. Shadow traces are graded before any cutover.
@@ -356,8 +468,11 @@ nothing. The cadence is hourly (`0 * * * *` in `railway.toml`).
 - **Cooling spends sleeve budget**: a COOL deposit is an ordinary grow in the
   waterfill and competes with the PRIMARY fill for the 20% cap; with a full
   sleeve it waits for HEAT withdrawals or TVL growth to free room.
-- **A PRIMARY market with no borrow is never seeded** (fill target 0). Its
-  first borrower has to arrive before the fill starts.
+- **Without a seed, a market with no borrow gets no deposit**: the PRIMARY
+  fill target and a steering target are both 0 there. Set
+  `SEED_<MARKET>_USDS` to open it.
+- **A seed binds steering, not caps**: a cap breach drains through it, and
+  the position then stays at the cap until the cap rises again.
 - **The reconciliation spot rate** is a linear-in-APY approximation of the
   curve (fee = 0, compounding ignored); the controller's target inversion is
   exact. Good enough for ranking deposits.
@@ -365,13 +480,14 @@ nothing. The cadence is hourly (`0 * * * *` in `railway.toml`).
   approximation, so projected drift depends on how callers segment the
   utilization path. Projections are indicative, not bit-exact forecasts.
 - **RETIRED is never drained**, even above its cap. Draining a retired
-  market means setting it to `STEERED` with `CAP_<MARKET>_USDS=0` /
-  `CAP_<MARKET>_BPS=0`.
+  market means setting it to `WINDING_DOWN`.
+- **A wind-down ends at the last borrower**: while any borrow remains, about
+  `borrow / gear` stays in the market.
 - **The 1 bps sliver is not a breach**: `effectiveCap` sits 1 bps under the
   on-chain relative cap, so a position that accrues past it after a fill is
   not drained — it does not exceed `marketCap` when the on-chain cap binds,
   and it is far below `MIN_PRIORITY_WITHDRAWAL_USDS` when the env cap binds.
-- **PRIMARY captures budget only** — it never drains other markets to fund
-  itself. With a full sleeve its fill comes only from same-batch withdrawals
-  (steering drains, priority withdrawals) and TVL growth, one step cap per
-  cycle.
+- **PRIMARY and seeds capture budget only** — neither drains other markets
+  to fund itself. With a full sleeve a seed or a fill comes only from
+  same-batch withdrawals (steering drains, priority withdrawals) and TVL
+  growth, one step cap per cycle.

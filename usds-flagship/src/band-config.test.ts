@@ -13,6 +13,7 @@ describe('parseBandConfig', () => {
     expect(cfg.utilMinBps).toBe(8000);
     expect(cfg.utilMaxBps).toBe(9500);
     expect(cfg.primaryMinUtilPercent).toBe(80);
+    expect(cfg.windDownUtilBps).toBe(9400);
     expect(cfg.utilDeadbandBps).toBe(50);
     expect(cfg.minBandActionUsds).toBe(10_000n * WAD);
     expect(cfg.minPriorityWithdrawalUsds).toBe(50_000n * WAD);
@@ -72,6 +73,39 @@ describe('parseBandConfig', () => {
     it('rejects non-canonical values instead of defaulting', () => {
       expect(() => parseBandConfig({ ...REQUIRED, PRIMARY_MIN_UTIL_PERCENT: '80.5' })).toThrow(/PRIMARY_MIN_UTIL_PERCENT/);
       expect(() => parseBandConfig({ ...REQUIRED, PRIMARY_MIN_UTIL_PERCENT: '' })).toThrow(/PRIMARY_MIN_UTIL_PERCENT/);
+    });
+  });
+
+  describe('WIND_DOWN_UTIL_BPS', () => {
+    it('defaults to the 94% gear', () => {
+      expect(parseBandConfig(REQUIRED).windDownUtilBps).toBe(9400);
+    });
+
+    it('accepts the lowest and the highest gear, 90% and 97%', () => {
+      expect(parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '9000' }).windDownUtilBps).toBe(9000);
+      expect(parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '9700' }).windDownUtilBps).toBe(9700);
+    });
+
+    it('accepts a half-percent gear', () => {
+      expect(parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '9450' }).windDownUtilBps).toBe(9450);
+    });
+
+    it('rejects a value one step outside the gear range', () => {
+      expect(() => parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '8950' })).toThrow(/WIND_DOWN_UTIL_BPS.*9000\.\.9700/);
+      expect(() => parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '9750' })).toThrow(/WIND_DOWN_UTIL_BPS.*9000\.\.9700/);
+    });
+
+    it('rejects a value between two gears', () => {
+      expect(() => parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '9425' })).toThrow(/WIND_DOWN_UTIL_BPS.*steps of 50/);
+    });
+
+    it('rejects a percent typed where bps are expected instead of reading it as 0.94%', () => {
+      expect(() => parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '94' })).toThrow(/WIND_DOWN_UTIL_BPS/);
+    });
+
+    it('rejects non-canonical values instead of defaulting', () => {
+      expect(() => parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '94.5' })).toThrow(/WIND_DOWN_UTIL_BPS/);
+      expect(() => parseBandConfig({ ...REQUIRED, WIND_DOWN_UTIL_BPS: '' })).toThrow(/WIND_DOWN_UTIL_BPS/);
     });
   });
 

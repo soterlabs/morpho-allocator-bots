@@ -4,10 +4,12 @@ import { assertBandBatchSafe, type PlannedBatchCall } from './batch-guards.js';
 
 // Production-scale vault: 35M totalAssets -> sleeve cap 20% = 7M, floor 15% = 5.25M.
 // Three markets holding 4.1M / 1.2M / 0.7M -> sleeve 6.0M; step caps 1M.
+// No market is being wound down unless a test says so.
 function guard(overrides: {
   calls: PlannedBatchCall[];
   legDeltas: bigint[];
   pinnedPerMarketAssets?: bigint[];
+  windingDownByIndex?: boolean[];
 }) {
   return () => assertBandBatchSafe({
     pinnedPerMarketAssets: [parseEther('4100000'), parseEther('1200000'), parseEther('700000')],
@@ -17,6 +19,7 @@ function guard(overrides: {
     maxAllocateUsds: parseEther('1000000'),
     maxDeallocateUsds: parseEther('1000000'),
     marketNames: ['cbBTC/USDS', 'wstETH/USDS', 'PT-sUSDS/USDS'],
+    windingDownByIndex: [false, false, false],
     ...overrides,
   });
 }
@@ -160,5 +163,83 @@ describe('post-batch sleeve band', () => {
       legDeltas: [0n, parseEther('200000'), 0n],
       pinnedPerMarketAssets: [parseEther('4000000'), parseEther('1000000'), 0n],
     })).not.toThrow();
+  });
+});
+
+describe('a market being wound down (PT-sUSDS/USDS, index 2)', () => {
+  const PT_WINDING_DOWN = [false, false, true];
+
+  it('accepts a wind-down deallocate that takes the sleeve through the floor', () => {
+    // 6.0M sleeve - 800k = 5.2M, under the 5.25M floor.
+    expect(guard({
+      calls: [{ marketIndex: 2, action: 'deallocate', amount: parseEther('800000') }],
+      legDeltas: [0n, 0n, -parseEther('800000')],
+      pinnedPerMarketAssets: [parseEther('4000000'), parseEther('1200000'), parseEther('800000')],
+      windingDownByIndex: PT_WINDING_DOWN,
+    })).not.toThrow();
+  });
+
+  it('throws on the same deallocate when the market is not being wound down', () => {
+    expect(guard({
+      calls: [{ marketIndex: 2, action: 'deallocate', amount: parseEther('800000') }],
+      legDeltas: [0n, 0n, -parseEther('800000')],
+      pinnedPerMarketAssets: [parseEther('4000000'), parseEther('1200000'), parseEther('800000')],
+    })).toThrow(/floor/);
+  });
+
+  it('accepts a wind-down deallocate from a sleeve already under the floor', () => {
+    // 3.5M sleeve is 10% of the vault; the wind-down takes it to 3.4M.
+    expect(guard({
+      calls: [{ marketIndex: 2, action: 'deallocate', amount: parseEther('100000') }],
+      legDeltas: [0n, 0n, -parseEther('100000')],
+      pinnedPerMarketAssets: [parseEther('2200000'), parseEther('1200000'), parseEther('100000')],
+      windingDownByIndex: PT_WINDING_DOWN,
+    })).not.toThrow();
+  });
+
+  it('accepts a steering deallocate that lands the sleeve exactly on the floor after the wind-down', () => {
+    // 5.6M sleeve - 200k wind-down = 5.4M; a 150k steering drain lands on 5.25M.
+    expect(guard({
+      calls: [
+        { marketIndex: 2, action: 'deallocate', amount: parseEther('200000') },
+        { marketIndex: 0, action: 'deallocate', amount: parseEther('150000') },
+      ],
+      legDeltas: [-parseEther('150000'), 0n, -parseEther('200000')],
+      pinnedPerMarketAssets: [parseEther('4100000'), parseEther('1200000'), parseEther('300000')],
+      windingDownByIndex: PT_WINDING_DOWN,
+    })).not.toThrow();
+  });
+
+  it('throws when a steering deallocate goes 1 USDS past the floor after the wind-down', () => {
+    expect(guard({
+      calls: [
+        { marketIndex: 2, action: 'deallocate', amount: parseEther('200000') },
+        { marketIndex: 0, action: 'deallocate', amount: parseEther('150001') },
+      ],
+      legDeltas: [-parseEther('150001'), 0n, -parseEther('200000')],
+      pinnedPerMarketAssets: [parseEther('4100000'), parseEther('1200000'), parseEther('300000')],
+      windingDownByIndex: PT_WINDING_DOWN,
+    })).toThrow(/floor/);
+  });
+
+  it('throws when a steering deallocate deepens a breach the wind-down opened', () => {
+    // 5.3M sleeve - 200k wind-down = 5.1M, already under the floor: nothing else may drain.
+    expect(guard({
+      calls: [
+        { marketIndex: 2, action: 'deallocate', amount: parseEther('200000') },
+        { marketIndex: 0, action: 'deallocate', amount: parseEther('50000') },
+      ],
+      legDeltas: [-parseEther('50000'), 0n, -parseEther('200000')],
+      pinnedPerMarketAssets: [parseEther('3800000'), parseEther('1200000'), parseEther('300000')],
+      windingDownByIndex: PT_WINDING_DOWN,
+    })).toThrow(/floor/);
+  });
+
+  it('throws on an allocate into the market being wound down', () => {
+    expect(guard({
+      calls: [{ marketIndex: 2, action: 'allocate', amount: parseEther('100000') }],
+      legDeltas: [0n, 0n, parseEther('100000')],
+      windingDownByIndex: PT_WINDING_DOWN,
+    })).toThrow(/PT-sUSDS\/USDS is being wound down/);
   });
 });
